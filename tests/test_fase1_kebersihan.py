@@ -212,3 +212,20 @@ def test_paragraf_isi_dengan_angka_tetap():
     R, _ = _load_runner()
     txt = 'Pada 1942 Jepang menduduki Sumatra selama tiga tahun penuh.'
     assert R.clean_paragraph_text(txt) == txt
+
+
+# ------------------------------------------------ validator judul + suffix sumber
+def test_norm_title_abaikan_suffix_pdfdrive():
+    R, _ = _load_runner()
+    meta = ('The World Until Yesterday Apa yang Dapat Kita Pelajari Dari '
+            'Masyarakat Tradisional PDFDrive')
+    env = ('The World Until Yesterday Apa yang Dapat Kita Pelajari Dari '
+           'Masyarakat Tradisional')
+    assert R._norm_title(meta) == R._norm_title(env)
+
+
+def test_norm_title_abaikan_hash_dan_annas():
+    R, _ = _load_runner()
+    a = R._norm_title('Sriwijaya — Prof Dr X — ' + 'a' * 32 + ' — Annas Archive')
+    b = R._norm_title('Sriwijaya -- Prof__Dr__X')
+    assert a == b

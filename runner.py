@@ -51,6 +51,7 @@ def _norm_title(s):
     dibuang. 'Judul -- PDFDrive' == 'judul'."""
     s = re.sub(r'(?i)\b(pdfdrive|annas?\s*archive|z-?library|libgen|b-ok|'
                r'epub\s*bud|isbn\d*)\b', ' ', s or '')
+    s = re.sub(r'(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])', ' ', s)
     return re.sub(r'[^a-z0-9]+', '', s.lower())
 
 
