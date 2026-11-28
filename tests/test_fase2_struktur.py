@@ -93,3 +93,15 @@ def test_judul_epub_bersih_dari_pdfdrive():
     R = _load_runner()
     # BOOK_TITLE di-normalisasi saat modul dimuat
     assert 'PDFDrive' not in R.BOOK_TITLE
+
+
+def test_judul_prefix_bukan_subjudul():
+    """'DI BANDARA' adalah bab sendiri, bukan sub-judul 'DI BANDARA LAIN'."""
+    R = _load_runner()
+    pages = [_page(n, 'DI BANDARA') for n in range(10, 20)]
+    pages += [_page(n, 'DI BANDARA LAIN') for n in range(400, 420)]
+    bab = R.detect_headings(pages)
+    judul = [b['title'] for b in bab]
+    assert 'DI BANDARA' in judul
+    assert 'DI BANDARA LAIN' in judul
+    assert len(bab) == 2

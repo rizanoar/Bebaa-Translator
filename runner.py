@@ -313,16 +313,15 @@ def detect_headings(pages, min_hits=5):
     bab.sort(key=lambda d: d['page'])
     hasil = []
     for b in bab:
-        if any(b['title'] != h['title'] and b['title'] in h['title'] for h in bab):
-            continue        # sub-judul dari bab lain
         if hasil and b['page'] == hasil[-1]['page']:
             continue        # dua judul di halaman yang sama: ambil yang pertama
         # Dua judul sangat mirip dalam jarak dekat = satu bab yang judulnya
         # bergeser antar halaman (mis. 'BERBICARA...' lalu 'BERTUTUR...').
+        # JANGAN pakai uji substring: 'DI BANDARA' adalah bab tersendiri,
+        # bukan sub-judul dari 'DI BANDARA LAIN'.
         if hasil:
             prev = hasil[-1]
-            jarak = b['page'] - prev['page']
-            if jarak <= 12 and _mirip(prev['title'], b['title']) > 0.6:
+            if b['page'] - prev['page'] <= 12 and _mirip(prev['title'], b['title']) > 0.6:
                 continue
         hasil.append(b)
     return hasil
