@@ -229,3 +229,41 @@ def test_norm_title_abaikan_hash_dan_annas():
     a = R._norm_title('Sriwijaya — Prof Dr X — ' + 'a' * 32 + ' — Annas Archive')
     b = R._norm_title('Sriwijaya -- Prof__Dr__X')
     assert a == b
+
+
+# ------------------------------------------------ deteksi bahasa relatif
+def test_deteksi_prosa_inggris():
+    R, _ = _load_runner()
+    en = ("Compared to accidents, violence, and diseases, which are frequently "
+          "recognized and cited as causes of death in traditional societies, "
+          "death by starvation as witnessed by Wollaston is far less frequently "
+          "mentioned. When it occurs, starvation likely involves mass mortality, "
+          "because people in small-scale societies share food.")
+    assert R.looks_untranslated(en) is True
+
+
+def test_deteksi_prosa_indonesia_tidak_salah_tandai():
+    R, _ = _load_runner()
+    idn = ("Dibandingkan dengan kecelakaan, kekerasan, dan penyakit yang sering "
+           "dicatat sebagai penyebab kematian di masyarakat tradisional, kematian "
+           "karena kelaparan jauh lebih jarang disebutkan. Ketika terjadi, "
+           "kelaparan biasanya menimbulkan kematian massal karena orang di "
+           "masyarakat berskala kecil berbagi makanan dengan seluruh kelompok.")
+    assert R.looks_untranslated(idn) is False
+
+
+def test_daftar_pustaka_tidak_ditandai():
+    R, _ = _load_runner()
+    bib = ("Richard Lee, The !Kung San: Men, Women, and Work in a Foraging "
+           "Society (Cambridge: Cambridge University Press, 1979); Lorna "
+           "Marshall, The !Kung of Nyae Nyae (Cambridge, MA: Harvard University "
+           "Press, 1976); Marjorie Shostak, Nisa: The Life and Words of a !Kung "
+           "Woman (Cambridge, MA: Harvard University Press, 1981). Nuer di Sudan: "
+           "E. E. Evans-Pritchard, The Nuer of the Sudan (Oxford: Oxford "
+           "University Press, 1940).")
+    assert R.looks_untranslated(bib) is False
+
+
+def test_halaman_pendek_tidak_dinilai():
+    R, _ = _load_runner()
+    assert R.looks_untranslated('KATA PENGANTAR') is False

@@ -542,6 +542,15 @@ would could should will can are is be been these those who whom what when
 where why how all any more most other some such only than then into over
 """.split())
 
+# Stopword Indonesia: dipakai untuk MEMBANDINGKAN, bukan ambang absolut.
+# Halaman Indonesia selalu kaya kata fungsi ini; halaman Inggris hampir nol.
+_ID_STOP = frozenset("""
+yang dan dengan untuk tidak adalah pada dari ini itu telah akan ke di dalam
+oleh sebagai juga karena dapat bisa lebih saya mereka kita kami sudah para
+atau serta bahwa secara menjadi banyak saat ketika setelah sebelum harus
+hanya masih antara terhadap tanpa melalui sebuah suatu kita
+""".split())
+
 
 def strip_running_headers(txt, prev_lines=None):
     """Buang header/footer berulang dari teks OCR halaman (sebelum ke LLM).
@@ -597,11 +606,59 @@ def strip_running_headers(txt, prev_lines=None):
 
 
 def english_ratio(txt):
-    """Proporsi stopword Inggris terhadap seluruh kata (0.0-1.0)."""
-    words = (txt or '').lower().split()
+    """Proporsi stopword Inggris pada kata NON-kapital.
+
+    Kata berhuruf kapital (nama orang, judul buku, istilah) diabaikan: daftar
+    pustaka dan indeks berbahasa Indonesia tetap penuh judul Inggris, dan itu
+    bukan tanda halaman belum diterjemahkan.
+    """
+    words = [w for w in (txt or '').split() if w[:1].islower()]
     if not words:
         return 0.0
-    return sum(1 for w in words if w in _EN_STOP) / len(words)
+    return sum(1 for w in words if w.lower().strip('.,;:!?"\'') in _EN_STOP) / len(words)
+
+
+# Frasa penanda kalimat Inggris utuh. Daftar pustaka Indonesia yang berisi
+# judul/nama asing tidak memuat frasa ini, jadi tidak salah ditandai.
+_EN_PHRASES = (
+    ' of the ', ' in the ', ' to the ', ' on the ', ' and the ', ' is the ',
+    ' was the ', ' that the ', ' with the ', ' for the ', ' from the ',
+    ' it is ', ' there is ', ' there are ', ' you can ', ' we have ',
+    ' they were ', ' this is ', ' have been ', ' has been ', ' would be ',
+)
+
+
+def indonesian_ratio(txt):
+    """Proporsi stopword Indonesia (pembanding untuk deteksi bahasa)."""
+    words = [w for w in (txt or '').split() if w[:1].islower()]
+    if not words:
+        return 0.0
+    return sum(1 for w in words if w.lower().strip('.,;:!?"\'') in _ID_STOP) / len(words)
+
+
+def looks_untranslated(txt, min_kata=25):
+    """True bila prosa tampak belum diterjemahkan.
+
+    Perbandingan relatif: halaman Indonesia punya banyak stopword Indonesia
+    dan hampir tidak ada stopword Inggris. Halaman yang isinya masih Inggris
+    menunjukkan pola terbalik. Daftar pustaka/indeks/kredit dikecualikan;
+    teks sangat pendek (judul bab) tidak dinilai.
+    """
+    if not txt or len(txt.split()) < min_kata:
+        return False
+    # Daftar pustaka & halaman daftar: bukan prosa yang bisa dinilai
+    sitasi = len(re.findall(r'\([A-Z][\w\s.]+:\s*[A-Z][\w\s&.]+,\s*\d{4}\)', txt))
+    sitasi += len(re.findall(r'(?i)\b(ed\.\s*(rev\.|ke-\d)|press,\s*\d{4}|'
+                             r'university of|publisher)', txt))
+    if sitasi >= 2:
+        return False
+    segmen = [s for s in re.split(r'[;•|]', txt) if s.strip()]
+    if len(segmen) >= 6 and sum(len(s.split()) for s in segmen) / len(segmen) < 25:
+        return False
+    en, idn = english_ratio(txt), indonesian_ratio(txt)
+    if en > idn:
+        return True        # lebih banyak kata fungsi Inggris daripada Indonesia
+    return en > 0.15 and idn < 0.05
 
 
 def strip_meta_commentary(txt):
@@ -675,12 +732,12 @@ def translate_page_text(raw_text, page_num=None):
         meta_found = False
 
     # Validasi bahasa: terjemahan Indonesia yang benar hampir tidak pernah
-    # mengandung >8% stopword Inggris, kecuali sumbernya memang Inggris.
-    if clean and not src_is_english and len(clean.split()) > 80:
+    # mengandung kalimat Inggris utuh, kecuali sumbernya memang Inggris.
+    if clean and not src_is_english:
         ratio = english_ratio(clean)
-        if ratio > 0.08:
+        if looks_untranslated(clean) and ratio > 0.08:
             print(f"    Hal {page_num or '?'}: [warn] output {ratio:.0%} stopword Inggris "
-                  f"→ retry penegasan", flush=True)
+                  f"+ kalimat Inggris utuh → retry penegasan", flush=True)
             retry_txt = strip_meta_commentary(chat(
                 f"Translate to Indonesian (Bahasa Indonesia). The output MUST be in "
                 f"Indonesian, not English, not {lang}. Keep names/numbers. "
