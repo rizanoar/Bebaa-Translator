@@ -46,9 +46,12 @@ meta = json.loads(meta_file.read_text())
 
 
 def _norm_title(s):
-    """Normalisasi judul untuk perbandingan: alfanumerik lowercase saja.
-    'Sriwijaya -- Prof  Dr' == 'Sriwijaya — Prof Dr' == 'sriwijaya profdr'."""
-    return re.sub(r'[^a-z0-9]+', '', (s or '').lower())
+    """Normalisasi judul untuk perbandingan: alfanumerik lowercase saja,
+    setelah token sumber file (PDFDrive, Annas Archive, Z-Library, libgen)
+    dibuang. 'Judul -- PDFDrive' == 'judul'."""
+    s = re.sub(r'(?i)\b(pdfdrive|annas?\s*archive|z-?library|libgen|b-ok|'
+               r'epub\s*bud|isbn\d*)\b', ' ', s or '')
+    return re.sub(r'[^a-z0-9]+', '', s.lower())
 
 
 expected_title = (meta.get('title') or meta.get('filename', '')).replace('.pdf', '')
@@ -84,8 +87,9 @@ PRESERVE_IMAGES = os.getenv('PRESERVE_IMAGES', '0') == '1'
 # --- Vision OCR: pakai model vision (multimodal) untuk render+OCR halaman scan
 # Aktifkan dengan: USE_VISION=1  (fallback ke tesseract jika vision gagal)
 USE_VISION = os.getenv('USE_VISION', '0') == '1'
-# Lebar gambar yang dikirim ke vision (px). 1280 = keseimbangan akurasi/biaya.
-VISION_WIDTH = int(os.getenv('VISION_WIDTH', '1280'))
+# Lebar gambar yang dikirim ke vision (px). 1600 = akurasi OCR teks rapat;
+# turun otomatis ke 1280 bila provider menolak gambar besar (HTTP 400/413).
+VISION_WIDTH = int(os.getenv('VISION_WIDTH', '1600'))
 
 # ---------------------------------------------------------------- pdf utils
 def pdf_page_count():
@@ -709,6 +713,111 @@ def _flag_page(page_num, note):
     except Exception:
         pass
 
+# ---------------------------------------------------------------- gambar asli
+# PDF menyimpan ilustrasi sebagai objek gambar (bukan teks yang dirender).
+# Ekstraksi langsung dari objek PDF memberi kualitas asli dan ukuran jauh
+# lebih kecil dibanding render ulang 300dpi seluruh halaman.
+IMG_MIN_SIDE = int(os.getenv('IMG_MIN_SIDE', '90'))    # px; buang ikon/artefak
+_dedupe_hashes = {}          # sha1 isi file → nama file yang sudah ada
+
+
+def _sha1_file(path):
+    h = hashlib.sha1()
+    with open(path, 'rb') as f:
+        for blok in iter(lambda: f.read(65536), b''):
+            h.update(blok)
+    return h.hexdigest()
+
+
+def list_page_images(page):
+    """Daftar objek gambar di halaman (dari `pdfimages -list`).
+    Return list dict {num, width, height, xppi, yppi, size}. Kosong bila
+    halaman tidak punya gambar atau pdfimages tidak tersedia."""
+    try:
+        out = subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-list', str(PDF)],
+                             capture_output=True, text=True, timeout=120).stdout
+    except Exception:
+        return []
+    hasil = []
+    for line in out.splitlines()[2:]:
+        f = line.split()
+        if len(f) < 5 or not f[0].isdigit():
+            continue
+        try:
+            hasil.append({'num': int(f[1]), 'width': int(f[3]), 'height': int(f[4])})
+        except (ValueError, IndexError):
+            continue
+    return hasil
+
+
+def extract_pdf_images(page):
+    """Ekstrak gambar ASLI halaman dari PDF. Return list path (urut atas→bawah).
+
+    Filter: buang gambar lebih kecil dari IMG_MIN_SIDE (ikon, garis, artefak).
+    Fallback: return [] bila pdfimages gagal — pemanggil memakai render halaman.
+    """
+    infos = list_page_images(page)
+    if not infos:
+        return []
+    tmpdir = WORK_DIR / '.imgtmp'
+    tmpdir.mkdir(exist_ok=True)
+    pref = tmpdir / f'p{page}'
+    for f in tmpdir.glob(f'p{page}-*'):
+        f.unlink(missing_ok=True)
+    try:
+        subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-j',
+                        str(PDF), str(pref)],
+                       capture_output=True, timeout=300)
+    except Exception:
+        return []
+    hasil = []
+    for f in sorted(tmpdir.glob(f'p{page}-*')):
+        try:
+            from PIL import Image
+            with Image.open(f) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        if min(w, h) < IMG_MIN_SIDE:
+            continue          # ikon / garis pemisah / artefak
+        hasil.append(f)
+    return hasil
+
+
+def simpan_gambar(src, nama_dasar, kualitas=85, max_side=1600):
+    """Simpan gambar ke images/ dengan dedupe berbasis hash isi.
+
+    - JPEG kualitas 85, sisi terpanjang maksimal `max_side` (hemat ukuran).
+    - PNG berkanal alpha / line-art tetap PNG (JPEG merusak latar transparan).
+    - Gambar identik disimpan SEKALI; pemanggil berikutnya memakai file sama.
+    Return (nama_file_untuk_src_html, path_file).
+    """
+    from PIL import Image
+    src = pathlib.Path(str(src))
+    try:
+        im = Image.open(src)
+    except Exception:
+        return None, None
+    punya_alpha = im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)
+    # normalisasi orientasi & ukuran
+    if max(im.size) > max_side:
+        r = max_side / max(im.size)
+        im = im.resize((max(1, int(im.width * r)), max(1, int(im.height * r))),
+                       Image.LANCZOS)
+    ext = '.png' if punya_alpha else '.jpg'
+    tujuan = IMG_DIR / f'{nama_dasar}{ext}'
+    if punya_alpha:
+        im.save(tujuan, 'PNG', optimize=True)
+    else:
+        im.convert('RGB').save(tujuan, 'JPEG', quality=kualitas, optimize=True)
+    h = _sha1_file(tujuan)
+    if h in _dedupe_hashes:
+        tujuan.unlink(missing_ok=True)      # gambar sama sudah ada
+        return _dedupe_hashes[h], IMG_DIR / _dedupe_hashes[h]
+    _dedupe_hashes[h] = tujuan.name
+    return tujuan.name, tujuan
+
+
 # ---------------------------------------------------------------- preprocessing
 def preprocess_image(src_png):
     """OpenCV preprocessing untuk INPUT VISION: deskew + denoise + CLAHE.
@@ -754,6 +863,9 @@ def preprocess_image(src_png):
 
 
 # ---------------------------------------------------------------- vision OCR
+_VISION_WIDTH_AKTIF = VISION_WIDTH   # turun otomatis bila provider menolak
+
+
 def vision_ocr_page(png_path, page_num, text_only=False):
     """Vision OCR: transkrip teks + deteksi ilustrasi oleh model multimodal.
     - text_only=True → prompt hanya minta teks (ilustrasi diurus cache caller)
@@ -761,13 +873,14 @@ def vision_ocr_page(png_path, page_num, text_only=False):
       caller menentukan fallback (rescue/tesseract).
       illustrations: list of dict {label, description, y_start_pct, y_end_pct}
     """
+    global _VISION_WIDTH_AKTIF
     import base64, json as _json
     from PIL import Image
     png_path = pathlib.Path(str(png_path))
-    # Resize ke VISION_WIDTH px (default 1280 — akurat OCR, hemat bandwidth)
+    # Resize ke lebar vision aktif (default 1600 px — akurat untuk teks rapat)
     im = Image.open(str(png_path)).convert('RGB')
     w, h = im.size
-    ratio = min(VISION_WIDTH / w, 1.0)
+    ratio = min(_VISION_WIDTH_AKTIF / w, 1.0)
     small_path = png_path.with_suffix('.vision.jpg')
     im.resize((max(1, int(w * ratio)), max(1, int(h * ratio))),
               Image.LANCZOS).save(str(small_path), 'JPEG', quality=80)
@@ -816,6 +929,15 @@ def vision_ocr_page(png_path, page_num, text_only=False):
             if text_val and len(text_val.split()) >= 5:
                 return str(text_val), illustrations
     except urllib.error.HTTPError as e:
+        if e.code in (400, 413) and _VISION_WIDTH_AKTIF > 1280:
+            # Provider menolak gambar besar → turunkan lebar & coba sekali lagi
+            _VISION_WIDTH_AKTIF = 1280
+            print(f"    [warn] provider menolak gambar {e.code} hal {page_num} — "
+                  f"turun ke {_VISION_WIDTH_AKTIF}px", flush=True)
+            try:
+                return vision_ocr_page(png_path, page_num, text_only=text_only)
+            except Exception:
+                return None, None
         if e.code == 429:
             print(f"    [warn] vision quota 429 (rate limit) hal {page_num} — fallback tesseract", flush=True)
         else:
@@ -1077,17 +1199,37 @@ def process_page(p):
         # Buang header/footer/URL/nomor halaman berulang SEBELUM ke LLM
         raw_text = strip_running_headers(raw_text)
         word_cnt = len(raw_text.split())
+        # Gambar ASLI dari PDF (bukan render ulang halaman). Dipakai untuk
+        # menyisipkan ilustrasi di halaman yang juga berisi teks.
+        gambar_asli = []
+        try:
+            gambar_asli = extract_pdf_images(p)
+        except Exception as ge:
+            print(f"    [warn] ekstraksi gambar hal {p} gagal: {ge}", flush=True)
+
         if word_cnt < 25:
-            # Ilustrasi: butuh PNG (mungkin belum dirender jika pdftotext jalan)
-            if src_png is None:
-                src_png = _render_page_png(p)
-            dest = IMG_DIR / f"page_{p:04d}.png"
-            shutil.copy(src_png, dest)
-            html = (
-                f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
-                f"<div><img src='images/page_{p:04d}.png' alt='Hal {p}' "
-                f"style='max-width:100%;'/></div>"
-            )
+            # Halaman tanpa teks: pakai gambar asli bila ada (lebih kecil &
+            # lebih tajam), selain itu render halaman sebagai gambar.
+            if gambar_asli:
+                html = f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                for i, g in enumerate(gambar_asli):
+                    nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
+                    if nama:
+                        html += (f"<div class='illustration-wrapper'><figure>"
+                                 f"<img src='images/{nama}' alt='Hal {p}' "
+                                 f"style='max-width:100%;'/></figure></div>\n")
+                print(f"    Hal {p}: {len(gambar_asli)} gambar asli disisipkan "
+                      f"(tanpa render penuh)", flush=True)
+            else:
+                if src_png is None:
+                    src_png = _render_page_png(p)
+                nama, _ = simpan_gambar(src_png, f"page_{p:04d}", kualitas=85)
+                nama = nama or f"page_{p:04d}.png"
+                html = (
+                    f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                    f"<div><img src='images/{nama}' alt='Hal {p}' "
+                    f"style='max-width:100%;'/></div>"
+                )
         else:
             lines = [f"<h2>Halaman {p}</h2>"]
             # --- TABEL / DAFTAR ISI: full-page image, SKIP terjemahan ---
@@ -1154,6 +1296,25 @@ def process_page(p):
                 bersih = clean_paragraph_text(para.strip())
                 if bersih:
                     lines.append(f"<p>{_esc(bersih)}</p>")
+
+            # --- ILUSTRASI ASLI PDF di halaman teks ---
+            # Dulu ilustrasi di tengah halaman teks hilang karena hanya
+            # dideteksi vision. Sekarang objek gambar PDF jadi sumber utama.
+            # Ditaruh setelah teks agar tidak memotong alur baca.
+            if gambar_asli:
+                disisip = 0
+                for i, g in enumerate(gambar_asli):
+                    nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
+                    if nama:
+                        lines.append(
+                            f"<div class='illustration-wrapper'><figure>"
+                            f"<img src='images/{nama}' alt='Ilustrasi hal {p}' "
+                            f"style='max-width:100%;'>"
+                            f"<figcaption>Ilustrasi halaman {p}</figcaption>"
+                            f"</figure></div>")
+                        disisip += 1
+                if disisip:
+                    print(f"    Hal {p}: {disisip} ilustrasi asli disisipkan", flush=True)
             html = "\n".join(lines)
         # tulis atomik: tmp → rename (tidak ada setengah-file)
         tmp = page_html.with_suffix('.tmp')
