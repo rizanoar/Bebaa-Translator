@@ -51,12 +51,19 @@ def bersihkan_html(html):
         isi = re.sub(r'<[^>]+>', '', m.group(1)).strip()
         if not isi:
             return m.group(0)
+        # meta-komentar model yang dulu lolos ke EPUB
+        dari_meta = R.strip_meta_commentary(isi)
+        if dari_meta != isi:
+            if not dari_meta:
+                dibuang += 1
+                return ''
+            from html import escape
+            return f'<p>{escape(dari_meta)}</p>\n'
         bersih = R.clean_paragraph_text(isi)
         if not bersih:
             dibuang += 1
             return ''
         if bersih != isi:
-            # teks berubah (watermark dibuang) → tulis ulang paragrafnya
             from html import escape
             return f'<p>{escape(bersih)}</p>\n'
         return m.group(0)
