@@ -43,9 +43,21 @@ meta_file = WORK_DIR / 'meta.json'
 if not meta_file.exists():
     raise FileNotFoundError(f"meta.json not found in WORK_DIR — not a valid job directory: {WORK_DIR}")
 meta = json.loads(meta_file.read_text())
+
+
+def _norm_title(s):
+    """Normalisasi judul untuk perbandingan: alfanumerik lowercase saja.
+    'Sriwijaya -- Prof  Dr' == 'Sriwijaya — Prof Dr' == 'sriwijaya profdr'."""
+    return re.sub(r'[^a-z0-9]+', '', (s or '').lower())
+
+
 expected_title = (meta.get('title') or meta.get('filename', '')).replace('.pdf', '')
 book_title = os.getenv('BOOK_TITLE', '')
-if book_title and expected_title and book_title.replace('/', '') != expected_title.replace('/', ''):
+# Bandingkan bentuk ternormalisasi: app mengirim judul yang sudah dibersihkan
+# (clean_book_name) sehingga karakter seperti '—', '_', hash, atau suffix
+# 'PDFDrive' boleh berbeda tanpa mematikan job. Bug lama: perbandingan mentah
+# membuat setiap retry langsung mati dengan 'BOOK_TITLE mismatch'.
+if book_title and expected_title and _norm_title(book_title) != _norm_title(expected_title):
     raise RuntimeError(f"BOOK_TITLE mismatch! meta={expected_title!r}, env={book_title!r}")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 IMG_DIR = WORK_DIR / "images"
@@ -331,10 +343,172 @@ def detect_language(nl_text):
     print(f"[lang] Bahasa sumber terdeteksi: {best} (skor: {scores})", flush=True)
     return best
 
+# ---------------------------------------------------------------- teks bersih
+# Baris header/footer pemindai/penerbit yang berulang di ratusan halaman.
+# Dibuang SEBELUM teks dikirim ke LLM: hemat token, dan tidak masuk EPUB.
+_RE_URLISH = re.compile(
+    r'^(?:https?://|www\.)\S+$|^[\w.-]+\.(?:com|net|org|id|co|io|info|xyz)(?:/\S*)?$',
+    re.IGNORECASE)
+_RE_SYMBOLS_ONLY = re.compile(r'^[^\w]*$')                 # '●', '•', '—', '***'
+_RE_PAGE_NUMBER = re.compile(r'^\d{1,4}$')                # angka telanjang = no. halaman
+_RE_BARE_DIGITS_STRICT = re.compile(r'^[\[(]?\d{1,4}[\])]?$')
+
+# Watermark penerbit yang menyusup ke TENGAH paragraf isi (bukan paragraf
+# tersendiri). Dihapus inline; sisanya tetap dipertahankan.
+_RE_INLINE_PROMO = re.compile(
+    r'\s*(?:https?://)?(?:www\.)?facebook\.com/indonesiapustaka\s*', re.IGNORECASE)
+# Awalan nomor halaman + simbol yang menempel pada paragraf: '364 ● Judul Bab'
+_RE_LEAD_PAGEMARK = re.compile(r'^\s*\d{1,4}\s*[●•·▪]\s*')
+# Akhiran nomor halaman berdiri sendiri setelah titik
+_RE_TRAIL_PAGEMARK = re.compile(r'\s+\d{1,4}\s*$')
+# Kalimat pengantar promosi yang kehilangan objeknya (URL ada di baris lain)
+_RE_DANGLING_PROMO = re.compile(
+    r'(?i)^(?:bacaan\s+lengkap\s+dapat\s+diakses\s+di|'
+    r'kunjungi|follow|ikuti)\s*[:\-]?\s*$')
+_RE_DANGLING_PROMO_TAIL = re.compile(
+    r'(?i)\s*(?:bacaan\s+lengkap\s+dapat\s+diakses\s+di|kunjungi)\s*[:\-]?\s*$')
+
+
+def clean_paragraph_text(txt):
+    """Bersihkan satu paragraf dari watermark inline & penanda halaman.
+    Return teks bersih (bisa kosong bila ternyata hanya sampah)."""
+    if not txt:
+        return ''
+    s = _RE_INLINE_PROMO.sub(' ', txt)
+    s = _RE_LEAD_PAGEMARK.sub('', s)
+    s = _RE_TRAIL_PAGEMARK.sub('', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    # Sisa kalimat pengantar tanpa objek ('Bacaan lengkap dapat diakses di')
+    # muncul karena URL-nya dipisah ke baris sendiri saat OCR.
+    s = _RE_DANGLING_PROMO.sub('', s).strip()
+    s = _RE_DANGLING_PROMO_TAIL.sub('', s).strip()
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    # setelah dibersihkan, kalau tidak ada kata biasa → buang
+    if not re.search(r'[A-Za-z]{2,}', s):
+        return ''
+    return s
+
+# Kalimat pembuka meta-komentar model yang tidak boleh masuk buku.
+_META_OPENERS = (
+    'teks tersebut sudah dalam', 'teks ini sudah dalam', 'teks yang anda berikan sudah',
+    'berikut adalah versi', 'berikut terjemahannya', 'berikut adalah terjemahan',
+    'here is the translation', 'here is the translated', 'the text is already in',
+    'this text is already in', 'the provided text is already',
+    'maaf, saya tidak bisa', 'maaf, saya tidak dapat', "i'm sorry, but i can",
+    'i cannot translate', 'saya tidak dapat menerjemahkan',
+)
+
+# Stopword Inggris untuk validasi bahasa output (bukan daftar lengkap —
+# cukup untuk mendeteksi halaman yang sama sekali tidak diterjemahkan).
+_EN_STOP = frozenset("""
+the and of to in was were this that with from his had which their there
+have has been being they them he she it its as at by for on or but not
+would could should will can are is be been these those who whom what when
+where why how all any more most other some such only than then into over
+""".split())
+
+
+def strip_running_headers(txt, prev_lines=None):
+    """Buang header/footer berulang dari teks OCR halaman (sebelum ke LLM).
+
+    Aturan konservatif — lebih baik menyisakan daripada menghapus isi buku:
+      1. baris yang seluruhnya URL/domain (mis. 'http://facebook.com/...')
+      2. baris hanya simbol tanpa huruf/angka (mis. '●', '•', '***')
+      3. baris hanya angka 1-4 digit (nomor halaman)
+      4. baris pendek (<=80 char) identik dengan baris pertama/terakhir
+         halaman sebelumnya (running head) — hanya untuk 3 baris teratas
+         dan 3 baris terbawah, tidak pernah dari tengah paragraf.
+    Baris yang mengandung kata biasa TIDAK pernah dibuang oleh aturan 1-3,
+    dan aturan 4 hanya membuang baris yang panjangnya <=80 karakter.
+
+    prev_lines: daftar baris halaman sebelumnya (opsional, untuk aturan 4).
+    Return: teks dengan baris tak terpakai dibuang.
+    """
+    if not txt:
+        return txt
+    lines = [ln.strip() for ln in txt.splitlines()]
+    prev_set = set()
+    for ln in (prev_lines or []):
+        s = (ln or '').strip()
+        if s and len(s) <= 80:
+            prev_set.add(s)
+
+    kept = []
+    n = len(lines)
+    for i, ln in enumerate(lines):
+        if not ln:
+            kept.append('')
+            continue
+        if _RE_URLISH.match(ln) or _RE_SYMBOLS_ONLY.match(ln) or _RE_PAGE_NUMBER.match(ln):
+            continue
+        # running head: hanya di 3 baris teratas / terbawah, dan pendek
+        near_edge = i < 3 or i >= n - 3
+        if near_edge and prev_set and ln in prev_set and len(ln) <= 80:
+            # jangan buang kalimat lengkap yang kebetulan berulang
+            if not ln.endswith(('.', '!', '?', '…')) or len(ln) <= 60:
+                continue
+        kept.append(ln)
+    # rapatkan baris kosong berlebih
+    out, blank = [], False
+    for ln in kept:
+        if not ln:
+            if not blank:
+                out.append('')
+            blank = True
+        else:
+            out.append(ln)
+            blank = False
+    return '\n'.join(out).strip()
+
+
+def english_ratio(txt):
+    """Proporsi stopword Inggris terhadap seluruh kata (0.0-1.0)."""
+    words = (txt or '').lower().split()
+    if not words:
+        return 0.0
+    return sum(1 for w in words if w in _EN_STOP) / len(words)
+
+
+def strip_meta_commentary(txt):
+    """Buang kalimat pembuka meta dari model ('Teks tersebut sudah dalam ...',
+    'Berikut adalah terjemahan:', ...). Return teks bersih (bisa string kosong
+    bila seluruh output ternyata hanya meta-komentar)."""
+    if not txt:
+        return txt
+    s = txt.strip()
+    low = s.lower()
+    hit = next((op for op in _META_OPENERS if op in low[:400]), None)
+    if not hit:
+        return s
+    # 1) ada pemisah eksplisit → ambil bagian isi
+    for sep in ('\n\n', ':\n', ':'):
+        idx = s.find(sep)
+        if idx != -1:
+            tail = s[idx + len(sep):].strip()
+            # tail harus cukup panjang & bukan meta lagi
+            if len(tail.split()) >= 12 and not any(
+                    op in tail.lower()[:200] for op in _META_OPENERS):
+                return tail
+    # 2) baris pertama meta → coba buang baris itu saja
+    lines = s.splitlines()
+    rest = '\n'.join(lines[1:]).strip()
+    if len(rest.split()) >= 12 and not any(
+            op in rest.lower()[:200] for op in _META_OPENERS):
+        return rest
+    # 3) seluruh output hanya meta → kosong (caller akan retry / gagal)
+    return ''
+
+
 def translate_page_text(raw_text, page_num=None):
     """Terjemahkan satu teks halaman → Indonesia (cache + retry).
     Sumber sudah Bahasa Indonesia → lolos langsung tanpa panggil LLM.
-    page_num: nomor halaman (dipakai TEST_FAIL_PAGES)."""
+    page_num: nomor halaman (dipakai TEST_FAIL_PAGES).
+
+    Output divalidasi: meta-komentar model dibuang; bila hasilnya masih
+    didominasi bahasa Inggris padahal sumber bukan Inggris, dicoba sekali
+    lagi dengan penegasan. Kegagalan validasi TIDAK menggagalkan job —
+    halaman ditandai di pages.json agar bisa diaudit.
+    """
     cached = cache_get(raw_text)
     if cached:
         return cached, True
@@ -353,8 +527,57 @@ def translate_page_text(raw_text, page_num=None):
     out = chat(prompt, retries=5)   # chat() sudah retry+backoff+anti-truncation
     if not out or not out.strip():
         raise RuntimeError("terjemahan kosong dari model")
-    cache_put(raw_text, out)
-    return out, False
+
+    src_is_english = str(lang).lower().startswith('english')
+    meta_found = bool(strip_meta_commentary(out) != out.strip())
+    clean = strip_meta_commentary(out)
+    if not clean or (meta_found and len(clean.split()) < 8):
+        print(f"    Hal {page_num or '?'}: [warn] output hanya meta-komentar → retry tegas", flush=True)
+        clean = strip_meta_commentary(chat(
+            "Translate the following text into Indonesian. "
+            "Do NOT comment about the source language. Do NOT add any preface. "
+            "Output the translation only.\n\n" + raw_text, retries=3))
+        meta_found = False
+
+    # Validasi bahasa: terjemahan Indonesia yang benar hampir tidak pernah
+    # mengandung >8% stopword Inggris, kecuali sumbernya memang Inggris.
+    if clean and not src_is_english and len(clean.split()) > 80:
+        ratio = english_ratio(clean)
+        if ratio > 0.08:
+            print(f"    Hal {page_num or '?'}: [warn] output {ratio:.0%} stopword Inggris "
+                  f"→ retry penegasan", flush=True)
+            retry_txt = strip_meta_commentary(chat(
+                f"Translate to Indonesian (Bahasa Indonesia). The output MUST be in "
+                f"Indonesian, not English, not {lang}. Keep names/numbers. "
+                f"Output the translation only.\n\n{raw_text}", retries=3))
+            if retry_txt and english_ratio(retry_txt) < ratio:
+                clean = retry_txt
+            else:
+                _flag_page(page_num, 'output_bukan_indonesia')
+                print(f"    Hal {page_num or '?'}: [warn] masih {english_ratio(clean):.0%} "
+                      f"stopword Inggris — ditandai di pages.json", flush=True)
+    if meta_found:
+        _flag_page(page_num, 'meta_komentar_dibuang')
+    if not clean:
+        raise RuntimeError("terjemahan kosong setelah pembersihan meta-komentar")
+    cache_put(raw_text, clean)
+    return clean, False
+
+
+def _flag_page(page_num, note):
+    """Tandai halaman di pages.json untuk audit (best-effort, tidak raise)."""
+    if page_num is None:
+        return
+    try:
+        ps = load_pages_status()
+        ent = ps.get(str(page_num), {})
+        flags = set(ent.get('flags') or [])
+        flags.add(note)
+        ent['flags'] = sorted(flags)
+        ps[str(page_num)] = ent
+        save_pages_status(ps)
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------- preprocessing
 def preprocess_image(src_png):
@@ -721,6 +944,8 @@ def process_page(p):
     try:
         print(f"[*] Hal {p}/{MAX_PAGE} ekstraksi teks...", flush=True)
         raw_text, src_png = extract_text(p)
+        # Buang header/footer/URL/nomor halaman berulang SEBELUM ke LLM
+        raw_text = strip_running_headers(raw_text)
         word_cnt = len(raw_text.split())
         if word_cnt < 25:
             # Ilustrasi: butuh PNG (mungkin belum dirender jika pdftotext jalan)
@@ -796,8 +1021,9 @@ def process_page(p):
 
             # --- paragraf alami: gabungkan baris OCR/terjemahan ---
             for para in merge_ocr_paragraphs(id_txt).split("\n\n"):
-                if para.strip():
-                    lines.append(f"<p>{_esc(para.strip())}</p>")
+                bersih = clean_paragraph_text(para.strip())
+                if bersih:
+                    lines.append(f"<p>{_esc(bersih)}</p>")
             html = "\n".join(lines)
         # tulis atomik: tmp → rename (tidak ada setengah-file)
         tmp = page_html.with_suffix('.tmp')
