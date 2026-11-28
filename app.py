@@ -101,13 +101,22 @@ def _runner_alive(jid):
 def clean_book_name(fname):
     """Nama buku bersih: tanpa .pdf, tanpa prefix UUID/hash, separator rapi.
     'Sriwijaya_--_Prof__Dr__X_--_be6aa077..._--_Annas_Archive'
-      → 'Sriwijaya — Prof Dr X — Annas Archive'"""
+      → 'Sriwijaya — Prof Dr X'
+    Suffix sumber file (PDFDrive, Annas Archive, Z-Library, domain) dibuang
+    karena bukan bagian judul buku."""
     stem = _UUID_PREFIX.sub('', re.sub(r'\.pdf$', '', fname or '', flags=re.I))
     # token hex panjang (hash Annas Archive / checksum) dibuang
     stem = re.sub(r'(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])', '', stem)
     stem = stem.replace('_', ' ')
     stem = re.sub(r'\s*--+\s*', ' — ', stem)      # '--' → em dash
     stem = re.sub(r'(?:—\s*){2,}', '— ', stem)    # dash ganda → satu
+    # Sufiks sumber/penyedia file: bukan bagian judul.
+    stem = re.sub(r'(?i)\s*[—\-–,:]?\s*\b(pdfdrive|annas?\s*archive|z-?library|'
+                  r'libgen|epub\s*bud|b-ok)\b\.?\s*', ' ', stem)
+    # Domain / ekstensi sisa nama file (termasuk 'libgen.li', 'z-lib.io')
+    stem = re.sub(r'(?i)(?:\b[\w-]+\.(?:com|net|org|info|io|co|xyz|id|li|is|ru|to|se|me)\b)+', ' ', stem)
+    stem = re.sub(r'(?i)\s*\((?:z-lib(?:rary)?|annas?\s*archive)[^)]*\)', ' ', stem)
+    stem = re.sub(r'\(\s*\)', ' ', stem)          # kurung kosong sisa pembersihan
     stem = re.sub(r'\s{2,}', ' ', stem).strip(' —-')
     return stem or 'Buku'
 

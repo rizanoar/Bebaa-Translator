@@ -43,9 +43,25 @@ meta_file = WORK_DIR / 'meta.json'
 if not meta_file.exists():
     raise FileNotFoundError(f"meta.json not found in WORK_DIR — not a valid job directory: {WORK_DIR}")
 meta = json.loads(meta_file.read_text())
+
+
+def _norm_title(s):
+    """Normalisasi judul untuk perbandingan: alfanumerik lowercase saja,
+    setelah token sumber file (PDFDrive, Annas Archive, Z-Library, libgen)
+    dibuang. 'Judul -- PDFDrive' == 'judul'."""
+    s = re.sub(r'(?i)\b(pdfdrive|annas?\s*archive|z-?library|libgen|b-ok|'
+               r'epub\s*bud|isbn\d*)\b', ' ', s or '')
+    s = re.sub(r'(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])', ' ', s)
+    return re.sub(r'[^a-z0-9]+', '', s.lower())
+
+
 expected_title = (meta.get('title') or meta.get('filename', '')).replace('.pdf', '')
 book_title = os.getenv('BOOK_TITLE', '')
-if book_title and expected_title and book_title.replace('/', '') != expected_title.replace('/', ''):
+# Bandingkan bentuk ternormalisasi: app mengirim judul yang sudah dibersihkan
+# (clean_book_name) sehingga karakter seperti '—', '_', hash, atau suffix
+# 'PDFDrive' boleh berbeda tanpa mematikan job. Bug lama: perbandingan mentah
+# membuat setiap retry langsung mati dengan 'BOOK_TITLE mismatch'.
+if book_title and expected_title and _norm_title(book_title) != _norm_title(expected_title):
     raise RuntimeError(f"BOOK_TITLE mismatch! meta={expected_title!r}, env={book_title!r}")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 IMG_DIR = WORK_DIR / "images"
@@ -59,6 +75,12 @@ BATCH = int(os.getenv('BATCH_SIZE', '10'))          # ukuran gelombang (EPUB di-
 WORKERS = max(1, int(os.getenv('WORKERS', '4')))    # paralel LLM calls
 SWEEPS = int(os.getenv('SWEEPS', '3'))              # maksimum sweep untuk halaman yang gagal
 BOOK_TITLE = os.getenv('BOOK_TITLE', 'Terjemahan Buku')
+# Judul bersih untuk metadata EPUB: suffix sumber file (PDFDrive, Annas
+# Archive, Z-Library, domain) bukan bagian judul buku.
+_RE_JUNK_TITLE = re.compile(
+    r'(?i)\s*[—\-–,:]?\s*\b(pdfdrive|annas?\s*archive|z-?library|libgen|b-ok|epub\s*bud)\b\.?')
+BOOK_TITLE = re.sub(r'\s{2,}', ' ', _RE_JUNK_TITLE.sub(' ', BOOK_TITLE)).strip(' —-,') \
+    or 'Terjemahan Buku'
 CACHE_DB = pathlib.Path(os.getenv('CACHE_DB', str(WORK_DIR / 'cache.sqlite')))  # per-job, bukan global
 TEST_FAIL_PAGES = set(int(x) for x in os.getenv('TEST_FAIL_PAGES', '').split(',') if x.strip())
 # PRESERVE_IMAGES=1 → setiap halaman: PNG selalu di-embed + teks tetap diterjemahkan
@@ -66,8 +88,9 @@ PRESERVE_IMAGES = os.getenv('PRESERVE_IMAGES', '0') == '1'
 # --- Vision OCR: pakai model vision (multimodal) untuk render+OCR halaman scan
 # Aktifkan dengan: USE_VISION=1  (fallback ke tesseract jika vision gagal)
 USE_VISION = os.getenv('USE_VISION', '0') == '1'
-# Lebar gambar yang dikirim ke vision (px). 1280 = keseimbangan akurasi/biaya.
-VISION_WIDTH = int(os.getenv('VISION_WIDTH', '1280'))
+# Lebar gambar yang dikirim ke vision (px). 1600 = akurasi OCR teks rapat;
+# turun otomatis ke 1280 bila provider menolak gambar besar (HTTP 400/413).
+VISION_WIDTH = int(os.getenv('VISION_WIDTH', '1600'))
 
 # ---------------------------------------------------------------- pdf utils
 def pdf_page_count():
@@ -232,16 +255,106 @@ def cache_put(src_text, tgt_text):
         pass
 
 # ---------------------------------------------------------------- epub
+# ---------------------------------------------------------------- struktur bab
+_RE_HEADING_CANDIDATE = re.compile(r'^[A-Z0-9][A-Z0-9 \-\'’&.,:!?()/]+$')
+
+
+def _page_heading_candidates(html):
+    """Baris pendek HURUF KAPITAL di satu halaman yang layak jadi judul bab.
+    Return list teks kandidat (biasanya 1: running head halaman itu)."""
+    paras = re.findall(r'<p[^>]*>(.*?)</p>', html, flags=re.DOTALL)
+    out = []
+    for p in paras:
+        t = re.sub(r'<[^>]+>', '', p).strip()
+        t = re.sub(r'\s+', ' ', t)
+        if not t or len(t) > 80 or not t:
+            continue
+        words = t.split()
+        if len(words) < 2:          # satu kata kapital = bukan judul bab
+            continue
+        # harus dominan kapital
+        letters = [c for c in t if c.isalpha()]
+        if not letters:
+            continue
+        upper = sum(1 for c in letters if c.isupper())
+        if upper / len(letters) < 0.8:
+            continue
+        # kalimat isi yang kebetulan kapital: banyak titik/koma atau terlalu panjang
+        if t.count('.') > 1 or t.count(',') > 2:
+            continue
+        out.append(t)
+    return out
+
+
+def detect_headings(pages, min_hits=5):
+    """Deteksi judul bab dari kumpulan halaman (list of (nomor, html)).
+
+    Logika: judul bab muncul sebagai running head di header tiap halaman,
+    sehingga teksnya berulang di banyak halaman berurutan. Kandidat dengan
+    kemunculan >= min_hits dianggap judul bab; halaman pertama kemunculannya
+    adalah awal bab.
+
+    Return: list dict {'page': nomor_halaman_awal, 'title': judul, 'hits': n}
+    terurut naik berdasarkan nomor halaman. Bila tidak ada kandidat, return [].
+    """
+    from collections import Counter, defaultdict
+    hits = Counter()
+    first_page = {}
+    for num, html in pages:
+        cands = set(_page_heading_candidates(html))
+        for c in cands:
+            hits[c] += 1
+            if c not in first_page or num < first_page[c]:
+                first_page[c] = num
+
+    bab = [{'page': first_page[t], 'title': t, 'hits': n}
+           for t, n in hits.items() if n >= min_hits]
+    # buang judul yang merupakan bagian dari judul lain (mis. sub-judul)
+    bab.sort(key=lambda d: d['page'])
+    hasil = []
+    for b in bab:
+        if hasil and b['page'] == hasil[-1]['page']:
+            continue        # dua judul di halaman yang sama: ambil yang pertama
+        # Dua judul sangat mirip dalam jarak dekat = satu bab yang judulnya
+        # bergeser antar halaman (mis. 'BERBICARA...' lalu 'BERTUTUR...').
+        # JANGAN pakai uji substring: 'DI BANDARA' adalah bab tersendiri,
+        # bukan sub-judul dari 'DI BANDARA LAIN'.
+        if hasil:
+            prev = hasil[-1]
+            if b['page'] - prev['page'] <= 12 and _mirip(prev['title'], b['title']) > 0.6:
+                continue
+        hasil.append(b)
+    return hasil
+
+
+def _mirip(a, b):
+    """Kemiripan dua judul (0..1) berbasis kata yang sama."""
+    wa, wb = set(a.lower().split()), set(b.lower().split())
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / max(len(wa), len(wb))
+
+
 def update_epub():
-    """Bangun ulang EPUB kumulatif dari page_*.html (atomic-ish)."""
+    """Bangun ulang EPUB dari page_*.html (atomic-ish).
+
+    Struktur: tiap bab menjadi bagian sendiri (h1) sehingga pandoc memecah
+    EPUB per bab dan daftar isi berisi judul bab nyata, bukan 'Halaman N'.
+    Nomor halaman asli dipertahankan sebagai anchor kecil untuk rujukan.
+    """
     pages = sorted(WORK_DIR.glob("page_*.html"))
     css = """
     body { font-family: Georgia, 'Times New Roman', serif; font-size: 1em;
            line-height: 1.6; margin: 0 5%; text-align: justify; hyphens: auto; }
+    h1.chapter-title { font-size: 1.6em; font-weight: bold; margin: 0 0 1.2em 0;
+         text-align: center; color: #111; page-break-before: always;
+         line-height: 1.25; }
     h2 { font-size: 1.3em; font-weight: bold; margin: 1.5em 0 0.6em 0;
          text-align: center; color: #1a1a1a; border-bottom: 1px solid #ccc;
          padding-bottom: 0.3em; }
     p { margin: 0 0 0.9em 0; text-indent: 0; }
+    .page-number { font-size: 0.7em; color: #999; text-align: center;
+                   margin: 1.4em 0 0.4em 0; letter-spacing: 0.08em; }
     .illustration-wrapper { margin: 1.5em 0; text-align: center;
                             page-break-inside: avoid; }
     .illustration-wrapper figure { margin: 0; padding: 0; }
@@ -254,30 +367,63 @@ def update_epub():
                   page-break-inside: avoid; }
     .page-image img { max-width: 100%; height: auto; }
     """
+    # Baca semua halaman sekali, lalu deteksi struktur bab.
+    isi = []
+    for pf in pages:
+        try:
+            num = int(re.search(r'(\d+)', pf.stem).group(1))
+        except Exception:
+            num = len(isi) + 1
+        isi.append((num, pf.read_text(errors="replace")))
+
+    bab = detect_headings(isi)
+    bab_at = {b['page']: b['title'] for b in bab}
+    used_titles = set()
+
     xhtml = [
         "<?xml version='1.0' encoding='UTF-8'?>",
         "<!DOCTYPE html>",
         "<html xmlns='http://www.w3.org/1999/xhtml' lang='id'>",
-        f"<head><meta charset='utf-8'/><title>{BOOK_TITLE}</title>",
+        f"<head><meta charset='utf-8'/><title>{_esc(BOOK_TITLE)}</title>",
         f"<style type='text/css'>{css}</style></head>",
         "<body>",
     ]
-    for pf in pages:
-        xhtml.append(pf.read_text(errors="replace"))
+    for num, html in isi:
+        if num in bab_at:
+            judul = _esc(bab_at[num])
+            xhtml.append(f"<h1 class='chapter-title' id='bab-{num}'>{judul}</h1>")
+            used_titles.add(bab_at[num])
+            # running head yang sama tidak perlu diulang sebagai paragraf
+            html = re.sub(
+                r'<p[^>]*>\s*' + re.escape(bab_at[num]).replace(r'\ ', r'\s+') + r'\s*</p>\s*',
+                '', html, count=1)
+        # nomor halaman jadi anchor kecil, bukan judul
+        html = html.replace(f"<h2>Halaman {num}</h2>",
+                            f"<p class='page-number' id='hal-{num}'>— {num} —</p>")
+        html = re.sub(r'<h2>Halaman \d+( \(Ilustrasi\))?</h2>\s*', '', html)
+        xhtml.append(html)
     xhtml.extend(["</body>", "</html>"])
     book_file = WORK_DIR / "book.xhtml"
     book_file.write_text("\n".join(xhtml))
+
+    cmd = [
+        "pandoc", str(book_file), "-o", str(EPUB_PATH),
+        "--metadata", f"title={BOOK_TITLE}",
+        "--metadata", "lang=id",
+        "--toc", "--toc-depth=1",
+        "--split-level=1",
+        f"--resource-path={WORK_DIR}",
+    ]
     try:
-        subprocess.run([
-            "pandoc", str(book_file), "-o", str(EPUB_PATH),
-            "--metadata", f"title={BOOK_TITLE}",
-            "--metadata", "lang=id",
-            f"--resource-path={WORK_DIR}",
-        ], check=True)
+        subprocess.run(cmd, check=True)
     except FileNotFoundError:
         raise RuntimeError("pandoc tidak ditemukan — pasang pandoc untuk membangun EPUB")
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"pandoc gagal (rc={e.returncode}) — EPUB tidak dibangun")
+    if bab:
+        print(f"[epub] {len(bab)} bab terdeteksi → EPUB dipecah per bab", flush=True)
+    else:
+        print("[epub] tidak ada judul bab terdeteksi → EPUB satu bagian", flush=True)
 
 # ---------------------------------------------------------- translate
 def detect_language(nl_text):
@@ -331,10 +477,229 @@ def detect_language(nl_text):
     print(f"[lang] Bahasa sumber terdeteksi: {best} (skor: {scores})", flush=True)
     return best
 
+# ---------------------------------------------------------------- teks bersih
+# Baris header/footer pemindai/penerbit yang berulang di ratusan halaman.
+# Dibuang SEBELUM teks dikirim ke LLM: hemat token, dan tidak masuk EPUB.
+_RE_URLISH = re.compile(
+    r'^(?:https?://|www\.)\S+$|^[\w.-]+\.(?:com|net|org|id|co|io|info|xyz)(?:/\S*)?$',
+    re.IGNORECASE)
+_RE_SYMBOLS_ONLY = re.compile(r'^[^\w]*$')                 # '●', '•', '—', '***'
+_RE_PAGE_NUMBER = re.compile(r'^\d{1,4}$')                # angka telanjang = no. halaman
+_RE_BARE_DIGITS_STRICT = re.compile(r'^[\[(]?\d{1,4}[\])]?$')
+
+# Watermark penerbit yang menyusup ke TENGAH paragraf isi (bukan paragraf
+# tersendiri). Dihapus inline; sisanya tetap dipertahankan.
+_RE_INLINE_PROMO = re.compile(
+    r'\s*(?:https?://)?(?:www\.)?facebook\.com/indonesiapustaka\s*', re.IGNORECASE)
+# Awalan nomor halaman + simbol yang menempel pada paragraf: '364 ● Judul Bab'
+_RE_LEAD_PAGEMARK = re.compile(r'^\s*\d{1,4}\s*[●•·▪]\s*')
+# Akhiran nomor halaman berdiri sendiri setelah titik
+_RE_TRAIL_PAGEMARK = re.compile(r'\s+\d{1,4}\s*$')
+# Kalimat pengantar promosi yang kehilangan objeknya (URL ada di baris lain)
+_RE_DANGLING_PROMO = re.compile(
+    r'(?i)^(?:bacaan\s+lengkap\s+dapat\s+diakses\s+di|'
+    r'kunjungi|follow|ikuti)\s*[:\-]?\s*$')
+_RE_DANGLING_PROMO_TAIL = re.compile(
+    r'(?i)\s*(?:bacaan\s+lengkap\s+dapat\s+diakses\s+di|kunjungi)\s*[:\-]?\s*$')
+
+
+def clean_paragraph_text(txt):
+    """Bersihkan satu paragraf dari watermark inline & penanda halaman.
+    Return teks bersih (bisa kosong bila ternyata hanya sampah)."""
+    if not txt:
+        return ''
+    s = _RE_INLINE_PROMO.sub(' ', txt)
+    s = _RE_LEAD_PAGEMARK.sub('', s)
+    s = _RE_TRAIL_PAGEMARK.sub('', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    # Sisa kalimat pengantar tanpa objek ('Bacaan lengkap dapat diakses di')
+    # muncul karena URL-nya dipisah ke baris sendiri saat OCR.
+    s = _RE_DANGLING_PROMO.sub('', s).strip()
+    s = _RE_DANGLING_PROMO_TAIL.sub('', s).strip()
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    # setelah dibersihkan, kalau tidak ada kata biasa → buang
+    if not re.search(r'[A-Za-z]{2,}', s):
+        return ''
+    return s
+
+# Kalimat pembuka meta-komentar model yang tidak boleh masuk buku.
+_META_OPENERS = (
+    'teks tersebut sudah dalam', 'teks ini sudah dalam', 'teks yang anda berikan sudah',
+    'berikut adalah versi', 'berikut terjemahannya', 'berikut adalah terjemahan',
+    'here is the translation', 'here is the translated', 'the text is already in',
+    'this text is already in', 'the provided text is already',
+    'maaf, saya tidak bisa', 'maaf, saya tidak dapat', "i'm sorry, but i can",
+    'i cannot translate', 'saya tidak dapat menerjemahkan',
+)
+
+# Stopword Inggris untuk validasi bahasa output (bukan daftar lengkap —
+# cukup untuk mendeteksi halaman yang sama sekali tidak diterjemahkan).
+_EN_STOP = frozenset("""
+the and of to in was were this that with from his had which their there
+have has been being they them he she it its as at by for on or but not
+would could should will can are is be been these those who whom what when
+where why how all any more most other some such only than then into over
+""".split())
+
+# Stopword Indonesia: dipakai untuk MEMBANDINGKAN, bukan ambang absolut.
+# Halaman Indonesia selalu kaya kata fungsi ini; halaman Inggris hampir nol.
+_ID_STOP = frozenset("""
+yang dan dengan untuk tidak adalah pada dari ini itu telah akan ke di dalam
+oleh sebagai juga karena dapat bisa lebih saya mereka kita kami sudah para
+atau serta bahwa secara menjadi banyak saat ketika setelah sebelum harus
+hanya masih antara terhadap tanpa melalui sebuah suatu kita
+""".split())
+
+
+def strip_running_headers(txt, prev_lines=None):
+    """Buang header/footer berulang dari teks OCR halaman (sebelum ke LLM).
+
+    Aturan konservatif — lebih baik menyisakan daripada menghapus isi buku:
+      1. baris yang seluruhnya URL/domain (mis. 'http://facebook.com/...')
+      2. baris hanya simbol tanpa huruf/angka (mis. '●', '•', '***')
+      3. baris hanya angka 1-4 digit (nomor halaman)
+      4. baris pendek (<=80 char) identik dengan baris pertama/terakhir
+         halaman sebelumnya (running head) — hanya untuk 3 baris teratas
+         dan 3 baris terbawah, tidak pernah dari tengah paragraf.
+    Baris yang mengandung kata biasa TIDAK pernah dibuang oleh aturan 1-3,
+    dan aturan 4 hanya membuang baris yang panjangnya <=80 karakter.
+
+    prev_lines: daftar baris halaman sebelumnya (opsional, untuk aturan 4).
+    Return: teks dengan baris tak terpakai dibuang.
+    """
+    if not txt:
+        return txt
+    lines = [ln.strip() for ln in txt.splitlines()]
+    prev_set = set()
+    for ln in (prev_lines or []):
+        s = (ln or '').strip()
+        if s and len(s) <= 80:
+            prev_set.add(s)
+
+    kept = []
+    n = len(lines)
+    for i, ln in enumerate(lines):
+        if not ln:
+            kept.append('')
+            continue
+        if _RE_URLISH.match(ln) or _RE_SYMBOLS_ONLY.match(ln) or _RE_PAGE_NUMBER.match(ln):
+            continue
+        # running head: hanya di 3 baris teratas / terbawah, dan pendek
+        near_edge = i < 3 or i >= n - 3
+        if near_edge and prev_set and ln in prev_set and len(ln) <= 80:
+            # jangan buang kalimat lengkap yang kebetulan berulang
+            if not ln.endswith(('.', '!', '?', '…')) or len(ln) <= 60:
+                continue
+        kept.append(ln)
+    # rapatkan baris kosong berlebih
+    out, blank = [], False
+    for ln in kept:
+        if not ln:
+            if not blank:
+                out.append('')
+            blank = True
+        else:
+            out.append(ln)
+            blank = False
+    return '\n'.join(out).strip()
+
+
+def english_ratio(txt):
+    """Proporsi stopword Inggris pada kata NON-kapital.
+
+    Kata berhuruf kapital (nama orang, judul buku, istilah) diabaikan: daftar
+    pustaka dan indeks berbahasa Indonesia tetap penuh judul Inggris, dan itu
+    bukan tanda halaman belum diterjemahkan.
+    """
+    words = [w for w in (txt or '').split() if w[:1].islower()]
+    if not words:
+        return 0.0
+    return sum(1 for w in words if w.lower().strip('.,;:!?"\'') in _EN_STOP) / len(words)
+
+
+# Frasa penanda kalimat Inggris utuh. Daftar pustaka Indonesia yang berisi
+# judul/nama asing tidak memuat frasa ini, jadi tidak salah ditandai.
+_EN_PHRASES = (
+    ' of the ', ' in the ', ' to the ', ' on the ', ' and the ', ' is the ',
+    ' was the ', ' that the ', ' with the ', ' for the ', ' from the ',
+    ' it is ', ' there is ', ' there are ', ' you can ', ' we have ',
+    ' they were ', ' this is ', ' have been ', ' has been ', ' would be ',
+)
+
+
+def indonesian_ratio(txt):
+    """Proporsi stopword Indonesia (pembanding untuk deteksi bahasa)."""
+    words = [w for w in (txt or '').split() if w[:1].islower()]
+    if not words:
+        return 0.0
+    return sum(1 for w in words if w.lower().strip('.,;:!?"\'') in _ID_STOP) / len(words)
+
+
+def looks_untranslated(txt, min_kata=25):
+    """True bila prosa tampak belum diterjemahkan.
+
+    Perbandingan relatif: halaman Indonesia punya banyak stopword Indonesia
+    dan hampir tidak ada stopword Inggris. Halaman yang isinya masih Inggris
+    menunjukkan pola terbalik. Daftar pustaka/indeks/kredit dikecualikan;
+    teks sangat pendek (judul bab) tidak dinilai.
+    """
+    if not txt or len(txt.split()) < min_kata:
+        return False
+    # Daftar pustaka & halaman daftar: bukan prosa yang bisa dinilai
+    sitasi = len(re.findall(r'\([A-Z][\w\s.]+:\s*[A-Z][\w\s&.]+,\s*\d{4}\)', txt))
+    sitasi += len(re.findall(r'(?i)\b(ed\.\s*(rev\.|ke-\d)|press,\s*\d{4}|'
+                             r'university of|publisher)', txt))
+    if sitasi >= 2:
+        return False
+    segmen = [s for s in re.split(r'[;•|]', txt) if s.strip()]
+    if len(segmen) >= 6 and sum(len(s.split()) for s in segmen) / len(segmen) < 25:
+        return False
+    en, idn = english_ratio(txt), indonesian_ratio(txt)
+    if en > idn:
+        return True        # lebih banyak kata fungsi Inggris daripada Indonesia
+    return en > 0.15 and idn < 0.05
+
+
+def strip_meta_commentary(txt):
+    """Buang kalimat pembuka meta dari model ('Teks tersebut sudah dalam ...',
+    'Berikut adalah terjemahan:', ...). Return teks bersih (bisa string kosong
+    bila seluruh output ternyata hanya meta-komentar)."""
+    if not txt:
+        return txt
+    s = txt.strip()
+    low = s.lower()
+    hit = next((op for op in _META_OPENERS if op in low[:400]), None)
+    if not hit:
+        return s
+    # 1) ada pemisah eksplisit → ambil bagian isi
+    for sep in ('\n\n', ':\n', ':'):
+        idx = s.find(sep)
+        if idx != -1:
+            tail = s[idx + len(sep):].strip()
+            # tail harus cukup panjang & bukan meta lagi
+            if len(tail.split()) >= 12 and not any(
+                    op in tail.lower()[:200] for op in _META_OPENERS):
+                return tail
+    # 2) baris pertama meta → coba buang baris itu saja
+    lines = s.splitlines()
+    rest = '\n'.join(lines[1:]).strip()
+    if len(rest.split()) >= 12 and not any(
+            op in rest.lower()[:200] for op in _META_OPENERS):
+        return rest
+    # 3) seluruh output hanya meta → kosong (caller akan retry / gagal)
+    return ''
+
+
 def translate_page_text(raw_text, page_num=None):
     """Terjemahkan satu teks halaman → Indonesia (cache + retry).
     Sumber sudah Bahasa Indonesia → lolos langsung tanpa panggil LLM.
-    page_num: nomor halaman (dipakai TEST_FAIL_PAGES)."""
+    page_num: nomor halaman (dipakai TEST_FAIL_PAGES).
+
+    Output divalidasi: meta-komentar model dibuang; bila hasilnya masih
+    didominasi bahasa Inggris padahal sumber bukan Inggris, dicoba sekali
+    lagi dengan penegasan. Kegagalan validasi TIDAK menggagalkan job —
+    halaman ditandai di pages.json agar bisa diaudit.
+    """
     cached = cache_get(raw_text)
     if cached:
         return cached, True
@@ -353,8 +718,162 @@ def translate_page_text(raw_text, page_num=None):
     out = chat(prompt, retries=5)   # chat() sudah retry+backoff+anti-truncation
     if not out or not out.strip():
         raise RuntimeError("terjemahan kosong dari model")
-    cache_put(raw_text, out)
-    return out, False
+
+    src_is_english = str(lang).lower().startswith('english')
+    meta_found = bool(strip_meta_commentary(out) != out.strip())
+    clean = strip_meta_commentary(out)
+    if not clean or (meta_found and len(clean.split()) < 8):
+        print(f"    Hal {page_num or '?'}: [warn] output hanya meta-komentar → retry tegas", flush=True)
+        clean = strip_meta_commentary(chat(
+            "Translate the following text into Indonesian. "
+            "Do NOT comment about the source language. Do NOT add any preface. "
+            "Output the translation only.\n\n" + raw_text, retries=3))
+        meta_found = False
+
+    # Validasi bahasa: terjemahan Indonesia yang benar hampir tidak pernah
+    # mengandung kalimat Inggris utuh, kecuali sumbernya memang Inggris.
+    if clean and not src_is_english:
+        ratio = english_ratio(clean)
+        if looks_untranslated(clean) and ratio > 0.08:
+            print(f"    Hal {page_num or '?'}: [warn] output {ratio:.0%} stopword Inggris "
+                  f"+ kalimat Inggris utuh → retry penegasan", flush=True)
+            retry_txt = strip_meta_commentary(chat(
+                f"Translate to Indonesian (Bahasa Indonesia). The output MUST be in "
+                f"Indonesian, not English, not {lang}. Keep names/numbers. "
+                f"Output the translation only.\n\n{raw_text}", retries=3))
+            if retry_txt and english_ratio(retry_txt) < ratio:
+                clean = retry_txt
+            else:
+                _flag_page(page_num, 'output_bukan_indonesia')
+                print(f"    Hal {page_num or '?'}: [warn] masih {english_ratio(clean):.0%} "
+                      f"stopword Inggris — ditandai di pages.json", flush=True)
+    if meta_found:
+        _flag_page(page_num, 'meta_komentar_dibuang')
+    if not clean:
+        raise RuntimeError("terjemahan kosong setelah pembersihan meta-komentar")
+    cache_put(raw_text, clean)
+    return clean, False
+
+
+def _flag_page(page_num, note):
+    """Tandai halaman di pages.json untuk audit (best-effort, tidak raise)."""
+    if page_num is None:
+        return
+    try:
+        ps = load_pages_status()
+        ent = ps.get(str(page_num), {})
+        flags = set(ent.get('flags') or [])
+        flags.add(note)
+        ent['flags'] = sorted(flags)
+        ps[str(page_num)] = ent
+        save_pages_status(ps)
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------- gambar asli
+# PDF menyimpan ilustrasi sebagai objek gambar (bukan teks yang dirender).
+# Ekstraksi langsung dari objek PDF memberi kualitas asli dan ukuran jauh
+# lebih kecil dibanding render ulang 300dpi seluruh halaman.
+IMG_MIN_SIDE = int(os.getenv('IMG_MIN_SIDE', '90'))    # px; buang ikon/artefak
+_dedupe_hashes = {}          # sha1 isi file → nama file yang sudah ada
+
+
+def _sha1_file(path):
+    h = hashlib.sha1()
+    with open(path, 'rb') as f:
+        for blok in iter(lambda: f.read(65536), b''):
+            h.update(blok)
+    return h.hexdigest()
+
+
+def list_page_images(page):
+    """Daftar objek gambar di halaman (dari `pdfimages -list`).
+    Return list dict {num, width, height, xppi, yppi, size}. Kosong bila
+    halaman tidak punya gambar atau pdfimages tidak tersedia."""
+    try:
+        out = subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-list', str(PDF)],
+                             capture_output=True, text=True, timeout=120).stdout
+    except Exception:
+        return []
+    hasil = []
+    for line in out.splitlines()[2:]:
+        f = line.split()
+        if len(f) < 5 or not f[0].isdigit():
+            continue
+        try:
+            hasil.append({'num': int(f[1]), 'width': int(f[3]), 'height': int(f[4])})
+        except (ValueError, IndexError):
+            continue
+    return hasil
+
+
+def extract_pdf_images(page):
+    """Ekstrak gambar ASLI halaman dari PDF. Return list path (urut atas→bawah).
+
+    Filter: buang gambar lebih kecil dari IMG_MIN_SIDE (ikon, garis, artefak).
+    Fallback: return [] bila pdfimages gagal — pemanggil memakai render halaman.
+    """
+    infos = list_page_images(page)
+    if not infos:
+        return []
+    tmpdir = WORK_DIR / '.imgtmp'
+    tmpdir.mkdir(exist_ok=True)
+    pref = tmpdir / f'p{page}'
+    for f in tmpdir.glob(f'p{page}-*'):
+        f.unlink(missing_ok=True)
+    try:
+        subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-j',
+                        str(PDF), str(pref)],
+                       capture_output=True, timeout=300)
+    except Exception:
+        return []
+    hasil = []
+    for f in sorted(tmpdir.glob(f'p{page}-*')):
+        try:
+            from PIL import Image
+            with Image.open(f) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        if min(w, h) < IMG_MIN_SIDE:
+            continue          # ikon / garis pemisah / artefak
+        hasil.append(f)
+    return hasil
+
+
+def simpan_gambar(src, nama_dasar, kualitas=85, max_side=1600):
+    """Simpan gambar ke images/ dengan dedupe berbasis hash isi.
+
+    - JPEG kualitas 85, sisi terpanjang maksimal `max_side` (hemat ukuran).
+    - PNG berkanal alpha / line-art tetap PNG (JPEG merusak latar transparan).
+    - Gambar identik disimpan SEKALI; pemanggil berikutnya memakai file sama.
+    Return (nama_file_untuk_src_html, path_file).
+    """
+    from PIL import Image
+    src = pathlib.Path(str(src))
+    try:
+        im = Image.open(src)
+    except Exception:
+        return None, None
+    punya_alpha = im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)
+    # normalisasi orientasi & ukuran
+    if max(im.size) > max_side:
+        r = max_side / max(im.size)
+        im = im.resize((max(1, int(im.width * r)), max(1, int(im.height * r))),
+                       Image.LANCZOS)
+    ext = '.png' if punya_alpha else '.jpg'
+    tujuan = IMG_DIR / f'{nama_dasar}{ext}'
+    if punya_alpha:
+        im.save(tujuan, 'PNG', optimize=True)
+    else:
+        im.convert('RGB').save(tujuan, 'JPEG', quality=kualitas, optimize=True)
+    h = _sha1_file(tujuan)
+    if h in _dedupe_hashes:
+        tujuan.unlink(missing_ok=True)      # gambar sama sudah ada
+        return _dedupe_hashes[h], IMG_DIR / _dedupe_hashes[h]
+    _dedupe_hashes[h] = tujuan.name
+    return tujuan.name, tujuan
+
 
 # ---------------------------------------------------------------- preprocessing
 def preprocess_image(src_png):
@@ -401,6 +920,9 @@ def preprocess_image(src_png):
 
 
 # ---------------------------------------------------------------- vision OCR
+_VISION_WIDTH_AKTIF = VISION_WIDTH   # turun otomatis bila provider menolak
+
+
 def vision_ocr_page(png_path, page_num, text_only=False):
     """Vision OCR: transkrip teks + deteksi ilustrasi oleh model multimodal.
     - text_only=True → prompt hanya minta teks (ilustrasi diurus cache caller)
@@ -408,13 +930,14 @@ def vision_ocr_page(png_path, page_num, text_only=False):
       caller menentukan fallback (rescue/tesseract).
       illustrations: list of dict {label, description, y_start_pct, y_end_pct}
     """
+    global _VISION_WIDTH_AKTIF
     import base64, json as _json
     from PIL import Image
     png_path = pathlib.Path(str(png_path))
-    # Resize ke VISION_WIDTH px (default 1280 — akurat OCR, hemat bandwidth)
+    # Resize ke lebar vision aktif (default 1600 px — akurat untuk teks rapat)
     im = Image.open(str(png_path)).convert('RGB')
     w, h = im.size
-    ratio = min(VISION_WIDTH / w, 1.0)
+    ratio = min(_VISION_WIDTH_AKTIF / w, 1.0)
     small_path = png_path.with_suffix('.vision.jpg')
     im.resize((max(1, int(w * ratio)), max(1, int(h * ratio))),
               Image.LANCZOS).save(str(small_path), 'JPEG', quality=80)
@@ -463,6 +986,15 @@ def vision_ocr_page(png_path, page_num, text_only=False):
             if text_val and len(text_val.split()) >= 5:
                 return str(text_val), illustrations
     except urllib.error.HTTPError as e:
+        if e.code in (400, 413) and _VISION_WIDTH_AKTIF > 1280:
+            # Provider menolak gambar besar → turunkan lebar & coba sekali lagi
+            _VISION_WIDTH_AKTIF = 1280
+            print(f"    [warn] provider menolak gambar {e.code} hal {page_num} — "
+                  f"turun ke {_VISION_WIDTH_AKTIF}px", flush=True)
+            try:
+                return vision_ocr_page(png_path, page_num, text_only=text_only)
+            except Exception:
+                return None, None
         if e.code == 429:
             print(f"    [warn] vision quota 429 (rate limit) hal {page_num} — fallback tesseract", flush=True)
         else:
@@ -721,18 +1253,40 @@ def process_page(p):
     try:
         print(f"[*] Hal {p}/{MAX_PAGE} ekstraksi teks...", flush=True)
         raw_text, src_png = extract_text(p)
+        # Buang header/footer/URL/nomor halaman berulang SEBELUM ke LLM
+        raw_text = strip_running_headers(raw_text)
         word_cnt = len(raw_text.split())
+        # Gambar ASLI dari PDF (bukan render ulang halaman). Dipakai untuk
+        # menyisipkan ilustrasi di halaman yang juga berisi teks.
+        gambar_asli = []
+        try:
+            gambar_asli = extract_pdf_images(p)
+        except Exception as ge:
+            print(f"    [warn] ekstraksi gambar hal {p} gagal: {ge}", flush=True)
+
         if word_cnt < 25:
-            # Ilustrasi: butuh PNG (mungkin belum dirender jika pdftotext jalan)
-            if src_png is None:
-                src_png = _render_page_png(p)
-            dest = IMG_DIR / f"page_{p:04d}.png"
-            shutil.copy(src_png, dest)
-            html = (
-                f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
-                f"<div><img src='images/page_{p:04d}.png' alt='Hal {p}' "
-                f"style='max-width:100%;'/></div>"
-            )
+            # Halaman tanpa teks: pakai gambar asli bila ada (lebih kecil &
+            # lebih tajam), selain itu render halaman sebagai gambar.
+            if gambar_asli:
+                html = f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                for i, g in enumerate(gambar_asli):
+                    nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
+                    if nama:
+                        html += (f"<div class='illustration-wrapper'><figure>"
+                                 f"<img src='images/{nama}' alt='Hal {p}' "
+                                 f"style='max-width:100%;'/></figure></div>\n")
+                print(f"    Hal {p}: {len(gambar_asli)} gambar asli disisipkan "
+                      f"(tanpa render penuh)", flush=True)
+            else:
+                if src_png is None:
+                    src_png = _render_page_png(p)
+                nama, _ = simpan_gambar(src_png, f"page_{p:04d}", kualitas=85)
+                nama = nama or f"page_{p:04d}.png"
+                html = (
+                    f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                    f"<div><img src='images/{nama}' alt='Hal {p}' "
+                    f"style='max-width:100%;'/></div>"
+                )
         else:
             lines = [f"<h2>Halaman {p}</h2>"]
             # --- TABEL / DAFTAR ISI: full-page image, SKIP terjemahan ---
@@ -796,8 +1350,28 @@ def process_page(p):
 
             # --- paragraf alami: gabungkan baris OCR/terjemahan ---
             for para in merge_ocr_paragraphs(id_txt).split("\n\n"):
-                if para.strip():
-                    lines.append(f"<p>{_esc(para.strip())}</p>")
+                bersih = clean_paragraph_text(para.strip())
+                if bersih:
+                    lines.append(f"<p>{_esc(bersih)}</p>")
+
+            # --- ILUSTRASI ASLI PDF di halaman teks ---
+            # Dulu ilustrasi di tengah halaman teks hilang karena hanya
+            # dideteksi vision. Sekarang objek gambar PDF jadi sumber utama.
+            # Ditaruh setelah teks agar tidak memotong alur baca.
+            if gambar_asli:
+                disisip = 0
+                for i, g in enumerate(gambar_asli):
+                    nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
+                    if nama:
+                        lines.append(
+                            f"<div class='illustration-wrapper'><figure>"
+                            f"<img src='images/{nama}' alt='Ilustrasi hal {p}' "
+                            f"style='max-width:100%;'>"
+                            f"<figcaption>Ilustrasi halaman {p}</figcaption>"
+                            f"</figure></div>")
+                        disisip += 1
+                if disisip:
+                    print(f"    Hal {p}: {disisip} ilustrasi asli disisipkan", flush=True)
             html = "\n".join(lines)
         # tulis atomik: tmp → rename (tidak ada setengah-file)
         tmp = page_html.with_suffix('.tmp')

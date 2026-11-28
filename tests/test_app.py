@@ -91,7 +91,8 @@ def test_clean_book_name():
     raw = ('13e022f80b934a06b0f623b7db8f1cad_Sriwijaya_--_Prof__Dr__X_--_2011_'
            '--_be6aa077233e088d00faee08afa9e860_--_Annas_Archive.pdf')
     out = A.clean_book_name(raw)
-    assert out == 'Sriwijaya — Prof Dr X — 2011 — Annas Archive'
+    # 'Annas Archive' adalah suffix sumber file, bukan bagian judul buku
+    assert out == 'Sriwijaya — Prof Dr X — 2011'
 
 
 # ------------------------------------------------ notifikasi
