@@ -90,7 +90,10 @@ def test_pandoc_hilang_pesan_jelas(tmp_path):
         'def update_epub',
         '# ---------------------------------------------------------- translate',
         {'subprocess': subprocess, 'pathlib': pathlib, 'WORK_DIR': tmp_path,
-         'EPUB_PATH': tmp_path / 'out.epub', 'BOOK_TITLE': 'T', 'css': ''})
+         'EPUB_PATH': tmp_path / 'out.epub', 'BOOK_TITLE': 'T', 'css': '',
+         # pembantu struktur bab dipakai update_epub; kosongkan agar tes
+         # hanya menguji jalur kegagalan pandoc
+         'detect_headings': lambda pages: [], '_esc': lambda s: s})
     old = os.environ.get('PATH')
     os.environ['PATH'] = '/nonexistent'
     try:

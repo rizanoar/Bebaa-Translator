@@ -71,6 +71,12 @@ BATCH = int(os.getenv('BATCH_SIZE', '10'))          # ukuran gelombang (EPUB di-
 WORKERS = max(1, int(os.getenv('WORKERS', '4')))    # paralel LLM calls
 SWEEPS = int(os.getenv('SWEEPS', '3'))              # maksimum sweep untuk halaman yang gagal
 BOOK_TITLE = os.getenv('BOOK_TITLE', 'Terjemahan Buku')
+# Judul bersih untuk metadata EPUB: suffix sumber file (PDFDrive, Annas
+# Archive, Z-Library, domain) bukan bagian judul buku.
+_RE_JUNK_TITLE = re.compile(
+    r'(?i)\s*[—\-–,:]?\s*\b(pdfdrive|annas?\s*archive|z-?library|libgen|b-ok|epub\s*bud)\b\.?')
+BOOK_TITLE = re.sub(r'\s{2,}', ' ', _RE_JUNK_TITLE.sub(' ', BOOK_TITLE)).strip(' —-,') \
+    or 'Terjemahan Buku'
 CACHE_DB = pathlib.Path(os.getenv('CACHE_DB', str(WORK_DIR / 'cache.sqlite')))  # per-job, bukan global
 TEST_FAIL_PAGES = set(int(x) for x in os.getenv('TEST_FAIL_PAGES', '').split(',') if x.strip())
 # PRESERVE_IMAGES=1 → setiap halaman: PNG selalu di-embed + teks tetap diterjemahkan
@@ -244,16 +250,107 @@ def cache_put(src_text, tgt_text):
         pass
 
 # ---------------------------------------------------------------- epub
+# ---------------------------------------------------------------- struktur bab
+_RE_HEADING_CANDIDATE = re.compile(r'^[A-Z0-9][A-Z0-9 \-\'’&.,:!?()/]+$')
+
+
+def _page_heading_candidates(html):
+    """Baris pendek HURUF KAPITAL di satu halaman yang layak jadi judul bab.
+    Return list teks kandidat (biasanya 1: running head halaman itu)."""
+    paras = re.findall(r'<p[^>]*>(.*?)</p>', html, flags=re.DOTALL)
+    out = []
+    for p in paras:
+        t = re.sub(r'<[^>]+>', '', p).strip()
+        t = re.sub(r'\s+', ' ', t)
+        if not t or len(t) > 80 or not t:
+            continue
+        words = t.split()
+        if len(words) < 2:          # satu kata kapital = bukan judul bab
+            continue
+        # harus dominan kapital
+        letters = [c for c in t if c.isalpha()]
+        if not letters:
+            continue
+        upper = sum(1 for c in letters if c.isupper())
+        if upper / len(letters) < 0.8:
+            continue
+        # kalimat isi yang kebetulan kapital: banyak titik/koma atau terlalu panjang
+        if t.count('.') > 1 or t.count(',') > 2:
+            continue
+        out.append(t)
+    return out
+
+
+def detect_headings(pages, min_hits=5):
+    """Deteksi judul bab dari kumpulan halaman (list of (nomor, html)).
+
+    Logika: judul bab muncul sebagai running head di header tiap halaman,
+    sehingga teksnya berulang di banyak halaman berurutan. Kandidat dengan
+    kemunculan >= min_hits dianggap judul bab; halaman pertama kemunculannya
+    adalah awal bab.
+
+    Return: list dict {'page': nomor_halaman_awal, 'title': judul, 'hits': n}
+    terurut naik berdasarkan nomor halaman. Bila tidak ada kandidat, return [].
+    """
+    from collections import Counter, defaultdict
+    hits = Counter()
+    first_page = {}
+    for num, html in pages:
+        cands = set(_page_heading_candidates(html))
+        for c in cands:
+            hits[c] += 1
+            if c not in first_page or num < first_page[c]:
+                first_page[c] = num
+
+    bab = [{'page': first_page[t], 'title': t, 'hits': n}
+           for t, n in hits.items() if n >= min_hits]
+    # buang judul yang merupakan bagian dari judul lain (mis. sub-judul)
+    bab.sort(key=lambda d: d['page'])
+    hasil = []
+    for b in bab:
+        if any(b['title'] != h['title'] and b['title'] in h['title'] for h in bab):
+            continue        # sub-judul dari bab lain
+        if hasil and b['page'] == hasil[-1]['page']:
+            continue        # dua judul di halaman yang sama: ambil yang pertama
+        # Dua judul sangat mirip dalam jarak dekat = satu bab yang judulnya
+        # bergeser antar halaman (mis. 'BERBICARA...' lalu 'BERTUTUR...').
+        if hasil:
+            prev = hasil[-1]
+            jarak = b['page'] - prev['page']
+            if jarak <= 12 and _mirip(prev['title'], b['title']) > 0.6:
+                continue
+        hasil.append(b)
+    return hasil
+
+
+def _mirip(a, b):
+    """Kemiripan dua judul (0..1) berbasis kata yang sama."""
+    wa, wb = set(a.lower().split()), set(b.lower().split())
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / max(len(wa), len(wb))
+
+
 def update_epub():
-    """Bangun ulang EPUB kumulatif dari page_*.html (atomic-ish)."""
+    """Bangun ulang EPUB dari page_*.html (atomic-ish).
+
+    Struktur: tiap bab menjadi bagian sendiri (h1) sehingga pandoc memecah
+    EPUB per bab dan daftar isi berisi judul bab nyata, bukan 'Halaman N'.
+    Nomor halaman asli dipertahankan sebagai anchor kecil untuk rujukan.
+    """
     pages = sorted(WORK_DIR.glob("page_*.html"))
     css = """
     body { font-family: Georgia, 'Times New Roman', serif; font-size: 1em;
            line-height: 1.6; margin: 0 5%; text-align: justify; hyphens: auto; }
+    h1.chapter-title { font-size: 1.6em; font-weight: bold; margin: 0 0 1.2em 0;
+         text-align: center; color: #111; page-break-before: always;
+         line-height: 1.25; }
     h2 { font-size: 1.3em; font-weight: bold; margin: 1.5em 0 0.6em 0;
          text-align: center; color: #1a1a1a; border-bottom: 1px solid #ccc;
          padding-bottom: 0.3em; }
     p { margin: 0 0 0.9em 0; text-indent: 0; }
+    .page-number { font-size: 0.7em; color: #999; text-align: center;
+                   margin: 1.4em 0 0.4em 0; letter-spacing: 0.08em; }
     .illustration-wrapper { margin: 1.5em 0; text-align: center;
                             page-break-inside: avoid; }
     .illustration-wrapper figure { margin: 0; padding: 0; }
@@ -266,30 +363,63 @@ def update_epub():
                   page-break-inside: avoid; }
     .page-image img { max-width: 100%; height: auto; }
     """
+    # Baca semua halaman sekali, lalu deteksi struktur bab.
+    isi = []
+    for pf in pages:
+        try:
+            num = int(re.search(r'(\d+)', pf.stem).group(1))
+        except Exception:
+            num = len(isi) + 1
+        isi.append((num, pf.read_text(errors="replace")))
+
+    bab = detect_headings(isi)
+    bab_at = {b['page']: b['title'] for b in bab}
+    used_titles = set()
+
     xhtml = [
         "<?xml version='1.0' encoding='UTF-8'?>",
         "<!DOCTYPE html>",
         "<html xmlns='http://www.w3.org/1999/xhtml' lang='id'>",
-        f"<head><meta charset='utf-8'/><title>{BOOK_TITLE}</title>",
+        f"<head><meta charset='utf-8'/><title>{_esc(BOOK_TITLE)}</title>",
         f"<style type='text/css'>{css}</style></head>",
         "<body>",
     ]
-    for pf in pages:
-        xhtml.append(pf.read_text(errors="replace"))
+    for num, html in isi:
+        if num in bab_at:
+            judul = _esc(bab_at[num])
+            xhtml.append(f"<h1 class='chapter-title' id='bab-{num}'>{judul}</h1>")
+            used_titles.add(bab_at[num])
+            # running head yang sama tidak perlu diulang sebagai paragraf
+            html = re.sub(
+                r'<p[^>]*>\s*' + re.escape(bab_at[num]).replace(r'\ ', r'\s+') + r'\s*</p>\s*',
+                '', html, count=1)
+        # nomor halaman jadi anchor kecil, bukan judul
+        html = html.replace(f"<h2>Halaman {num}</h2>",
+                            f"<p class='page-number' id='hal-{num}'>— {num} —</p>")
+        html = re.sub(r'<h2>Halaman \d+( \(Ilustrasi\))?</h2>\s*', '', html)
+        xhtml.append(html)
     xhtml.extend(["</body>", "</html>"])
     book_file = WORK_DIR / "book.xhtml"
     book_file.write_text("\n".join(xhtml))
+
+    cmd = [
+        "pandoc", str(book_file), "-o", str(EPUB_PATH),
+        "--metadata", f"title={BOOK_TITLE}",
+        "--metadata", "lang=id",
+        "--toc", "--toc-depth=1",
+        "--split-level=1",
+        f"--resource-path={WORK_DIR}",
+    ]
     try:
-        subprocess.run([
-            "pandoc", str(book_file), "-o", str(EPUB_PATH),
-            "--metadata", f"title={BOOK_TITLE}",
-            "--metadata", "lang=id",
-            f"--resource-path={WORK_DIR}",
-        ], check=True)
+        subprocess.run(cmd, check=True)
     except FileNotFoundError:
         raise RuntimeError("pandoc tidak ditemukan — pasang pandoc untuk membangun EPUB")
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"pandoc gagal (rc={e.returncode}) — EPUB tidak dibangun")
+    if bab:
+        print(f"[epub] {len(bab)} bab terdeteksi → EPUB dipecah per bab", flush=True)
+    else:
+        print("[epub] tidak ada judul bab terdeteksi → EPUB satu bagian", flush=True)
 
 # ---------------------------------------------------------- translate
 def detect_language(nl_text):
