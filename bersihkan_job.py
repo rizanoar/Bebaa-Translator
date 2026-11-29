@@ -45,13 +45,21 @@ R = _muat_pembersih()
 def bersihkan_html(html):
     """Bersihkan semua <p> satu halaman. Return (html_baru, jumlah_dibuang)."""
     dibuang = 0
+    # Daftar pustaka / daftar singkatan: entri diawali inisial + titik
+    # ('Braddell, Roland. "An Introduction...'), atau penuh sitasi
+    # '(Kota: Penerbit, tahun)'. Di halaman seperti ini paragraf pendek berisi
+    # nomor halaman itu bagian dari entri, bukan sampah → jangan dibersihkan.
+    sitasi = len(re.findall(r'\([A-Z][\w\s.]+:\s*[A-Z][\w\s&.]+,?\s*\d{4}\)', html))
+    inisial = len(re.findall(r'<p>\s*[A-Z]\.\s*[A-Z]?\.?\s*[A-Z]', html))
+    daftar = sitasi >= 2 or inisial >= 3
 
     def ganti(m):
         nonlocal dibuang
         isi = re.sub(r'<[^>]+>', '', m.group(1)).strip()
         if not isi:
             return m.group(0)
-        # meta-komentar model yang dulu lolos ke EPUB
+        # meta-komentar model yang dulu lolos ke EPUB — selalu dibuang,
+        # termasuk di halaman daftar pustaka
         dari_meta = R.strip_meta_commentary(isi)
         if dari_meta != isi:
             if not dari_meta:
@@ -59,6 +67,8 @@ def bersihkan_html(html):
                 return ''
             from html import escape
             return f'<p>{escape(dari_meta)}</p>\n'
+        if daftar:
+            return m.group(0)     # halaman daftar: jangan sentuh teks entri
         bersih = R.clean_paragraph_text(isi)
         if not bersih:
             dibuang += 1

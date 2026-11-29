@@ -531,6 +531,39 @@ _META_OPENERS = (
     'maaf, saya tidak bisa', 'maaf, saya tidak dapat', "i'm sorry, but i can",
     'i cannot translate', 'saya tidak dapat menerjemahkan',
 )
+# Pola meta lain: model mengulang instruksi atau mengomentari tugasnya sendiri.
+_META_POLA = re.compile(
+    r'(?i)(?:\btidak ada teks\b[^.]{0,40}\b(?:perlu|untuk)\s+diterjemahkan|'
+    r'\bno text\b[^.]{0,40}\bto translate|'
+    r'\b(?:user|pengguna)\s+(?:requested|meminta|minta)|'
+    r'\b(?:translate|terjemah\w*)\s+(?:to|ke)\s+(?:indonesian|indonesia|bahasa)\b|'
+    r'\bteks\s+(?:inggris|belanda|asing)\b[^.]{0,40}\b(?:terjemah|translate|ganti)\w*|'
+    r'\b(?:english|dutch)\s+text\b[^.]{0,40}\btranslat\w*|'
+    r'\bcontoh\s+pangram\b|\bexample\s+sentence\b|'
+    r'\bgunakan\b\.?$|\buse\s+this\b\.?$|'
+    r'\bas\s+(?:an|the)\s+ai\b|'
+    r'\bi\s+will\s+(?:now\s+)?translate\b|'
+    r'\bfollowing\s+is\s+the\s+translation\b|'
+    r'\bhasil\s+terjemahan\b|\bcatatan\s*:|\bnote\s*:)')
+
+
+def _buang_kalimat_meta(t):
+    """Buang kalimat yang HANYA berisi instruksi/meta, sisakan kalimat isi.
+
+    Kalimat dianggap meta bila diawali penanda instruksi ('Translate...',
+    'Berikut...', 'Contoh pangram') ATAU sangat pendek dan berupa perintah
+    ('Gunakan.', 'Use this.'). Kalimat isi yang panjang tidak disentuh.
+    """
+    kal = re.split(r'(?<=[.!?])\s+', t)
+    sisa = []
+    for k in kal:
+        kl = k.lower().strip()
+        if any(op in kl for op in _META_OPENERS):
+            continue
+        if _META_POLA.match(kl) or (len(kl.split()) <= 4 and _META_POLA.search(kl)):
+            continue
+        sisa.append(k)
+    return ' '.join(sisa).strip()
 
 # Stopword Inggris untuk validasi bahasa output (bukan daftar lengkap —
 # cukup untuk mendeteksi halaman yang sama sekali tidak diterjemahkan).
@@ -661,33 +694,45 @@ def looks_untranslated(txt, min_kata=25):
 
 
 def strip_meta_commentary(txt):
-    """Buang kalimat pembuka meta dari model ('Teks tersebut sudah dalam ...',
-    'Berikut adalah terjemahan:', ...). Return teks bersih (bisa string kosong
-    bila seluruh output ternyata hanya meta-komentar)."""
+    """Buang kalimat meta dari model ('Teks tersebut sudah dalam ...',
+    'Berikut adalah terjemahan:', 'Translation, provide Indonesian text...').
+
+    Kalimat meta bisa muncul di AWAL, di TENGAH, atau di AKHIR output, dan
+    kadang bercampur teks asli. Return teks bersih; bila seluruh output hanya
+    meta-komentar, return string kosong.
+    """
     if not txt:
         return txt
     s = txt.strip()
-    low = s.lower()
-    hit = next((op for op in _META_OPENERS if op in low[:400]), None)
-    if not hit:
+
+    # Tidak ada penanda meta sama sekali → kembalikan apa adanya.
+    # JANGAN memotong teks pendek: judul bab, caption, dan baris isi sering
+    # hanya beberapa kata.
+    if not any(op in s.lower() for op in _META_OPENERS) and not _META_POLA.search(s):
         return s
-    # 1) ada pemisah eksplisit → ambil bagian isi
-    for sep in ('\n\n', ':\n', ':'):
-        idx = s.find(sep)
-        if idx != -1:
-            tail = s[idx + len(sep):].strip()
-            # tail harus cukup panjang & bukan meta lagi
-            if len(tail.split()) >= 12 and not any(
-                    op in tail.lower()[:200] for op in _META_OPENERS):
-                return tail
-    # 2) baris pertama meta → coba buang baris itu saja
-    lines = s.splitlines()
-    rest = '\n'.join(lines[1:]).strip()
-    if len(rest.split()) >= 12 and not any(
-            op in rest.lower()[:200] for op in _META_OPENERS):
-        return rest
-    # 3) seluruh output hanya meta → kosong (caller akan retry / gagal)
-    return ''
+
+    # 1) kalimat pembuka meta + pemisah eksplisit → ambil isi setelahnya
+    low = s.lower()
+    awal_meta = any(op in low[:400] for op in _META_OPENERS) or _META_POLA.search(s[:400])
+    if awal_meta:
+        for sep in ('\n\n', ':\n', ':'):
+            idx = s.find(sep)
+            if idx != -1:
+                tail = s[idx + len(sep):].strip()
+                if len(tail.split()) >= 12:
+                    s = tail
+                    break
+        else:
+            s = _buang_kalimat_meta(s)
+
+    # 2) sisa kalimat meta di tengah/akhir
+    if any(op in s.lower() for op in _META_OPENERS) or _META_POLA.search(s):
+        s = _buang_kalimat_meta(s)
+
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    # Kosong hanya bila memang tidak ada isi tersisa; kalau masih ada teks
+    # (walau pendek), itu isi buku — jangan dibuang.
+    return s
 
 
 def translate_page_text(raw_text, page_num=None):
@@ -776,6 +821,104 @@ def _flag_page(page_num, note):
 # lebih kecil dibanding render ulang 300dpi seluruh halaman.
 IMG_MIN_SIDE = int(os.getenv('IMG_MIN_SIDE', '90'))    # px; buang ikon/artefak
 _dedupe_hashes = {}          # sha1 isi file → nama file yang sudah ada
+
+
+_PAGE_BOX = None      # (width_pt, height_pt) halaman PDF, dibaca sekali
+
+
+def _page_size_pt():
+    """Ukuran halaman PDF dalam point (cache). 0,0 bila tidak terbaca."""
+    global _PAGE_BOX
+    if _PAGE_BOX is not None:
+        return _PAGE_BOX
+    w = h = 0
+    try:
+        out = subprocess.run(['pdfinfo', str(PDF)], capture_output=True,
+                             text=True, timeout=60).stdout
+        for line in out.splitlines():
+            if line.startswith('Page size:'):
+                bagian = line.split(':', 1)[1]
+                angka = re.findall(r'[\d.]+', bagian)
+                if len(angka) >= 2:
+                    w, h = float(angka[0]), float(angka[1])
+    except Exception:
+        pass
+    _PAGE_BOX = (w, h)
+    return _PAGE_BOX
+
+
+def page_size_pt(page):
+    """Ukuran halaman PDF halaman ke-`page` dalam point. (0,0) bila gagal."""
+    try:
+        out = subprocess.run(['pdfinfo', '-f', str(page), '-l', str(page), str(PDF)],
+                             capture_output=True, text=True, timeout=90).stdout
+        m = re.search(r'size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts', out, re.I)
+        if m:
+            return float(m.group(1)), float(m.group(2))
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def page_image_boxes(page):
+    """Gambar di halaman (dari `pdfimages -list`).
+
+    Return (page_w_pt, page_h_pt, [dict(num,width,height)]).
+    """
+    try:
+        out = subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-list', str(PDF)],
+                             capture_output=True, text=True, timeout=120).stdout
+    except Exception:
+        return 0, 0, []
+    hasil = []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 6 and f[0].isdigit():
+            try:
+                hasil.append({'num': int(f[1]), 'width': int(f[3]),
+                              'height': int(f[4])})
+            except (ValueError, IndexError):
+                continue
+    pw, ph = page_size_pt(page)
+    return pw, ph, hasil
+
+
+def covers_full_page(img_path, page=None, toleransi=0.80):
+    """True bila gambar menutupi hampir seluruh halaman → itu SCAN halaman.
+
+    Buku pindai menyimpan tiap halaman sebagai satu gambar seukuran halaman.
+    Gambar seperti itu TIDAK disisipkan sebagai ilustrasi: teksnya sudah
+    diterjemahkan, jadi menempelkan scan-nya membuat isi buku ganda.
+
+    Ilustrasi/peta di dalam halaman teks lebih kecil dari halaman → lolos.
+    Pembanding: ukuran gambar (px) vs ukuran halaman (pt) pada 72 pt/inci.
+    """
+    try:
+        from PIL import Image
+        with Image.open(str(img_path)) as im:
+            w, h = im.size
+        pw, ph = 0.0, 0.0
+        if page:
+            pw, ph, _ = page_image_boxes(page)
+        if not (pw and ph):
+            pw, ph = _page_size_pt()
+        if not (pw and ph):
+            return h >= 2400 and w >= 1600      # fallback: ukuran scan 300dpi
+        # halaman dalam inci → piksel pada 300 dpi
+        halaman_h_px = ph / 72.0 * 300
+        halaman_w_px = pw / 72.0 * 300
+        return (h >= halaman_h_px * toleransi) and (w >= halaman_w_px * toleransi)
+    except Exception:
+        return False
+
+
+def _gambar_layak_sisip(path, page):
+    """Filter akhir sebelum gambar disisipkan ke halaman teks.
+
+    Buang scan halaman penuh (sudah diwakili teks terjemahan). Ilustrasi dan
+    peta yang lebih kecil dari halaman tetap disisipkan.
+    """
+    return not covers_full_page(path, page)
 
 
 def _sha1_file(path):
@@ -1113,7 +1256,33 @@ def extract_text(p):
             print(f"    [warn] vision rescue gagal hal {p}: {ve2} — fallback tesseract", flush=True)
 
     # 4. Fallback: tesseract OCR (vision gagal atau tidak aktif)
+    # OCR pintar: coba beberapa konfigurasi (psm/bahasa/kolom/potong) lalu
+    # pilih hasil dengan confidence tertinggi. Menggantikan satu panggilan
+    # `--psm 3` yang mencampur dua kolom (halaman indeks Djambi: conf 53.9
+    # → 64.0 setelah dipecah per kolom).
     ocr_prefix = str(WORK_DIR / f"ocr_{p}")
+    # Halaman kosong: jangan buang waktu OCR (tidak ada yang bisa dibaca).
+    try:
+        import ocr_pintar as _OP
+        benar_kosong = _OP.halaman_kosong(src_png)
+    except Exception:
+        benar_kosong = False
+    if benar_kosong:
+        print(f"    Hal {p}: halaman kosong (tanpa tinta) — lewati OCR", flush=True)
+        return '', src_png
+    try:
+        import ocr_pintar as _OP
+        teks, info = _OP.baca_halaman_pintar(
+            src_png, tulis_log=lambda m: print(m, flush=True))
+        if info.get('kata'):
+            print(f"    Hal {p}: OCR {info['kata']} kata (conf {info['conf']}, "
+                  f"{info['varian']})", flush=True)
+            return teks, src_png
+        # OCR pintar tidak menghasilkan teks layak → coba tesseract biasa
+        print(f"    Hal {p}: OCR pintar tanpa hasil layak — coba tesseract dasar",
+              flush=True)
+    except Exception as oe:
+        print(f"    [warn] OCR pintar gagal hal {p}: {oe} — tesseract dasar", flush=True)
     try:
         subprocess.run([
             "tesseract", str(src_png), ocr_prefix, "-l", "nld+eng+ind", "--psm", "3"
@@ -1265,10 +1434,36 @@ def process_page(p):
             print(f"    [warn] ekstraksi gambar hal {p} gagal: {ge}", flush=True)
 
         if word_cnt < 25:
+            # Halaman tanpa teks. Bedakan: halaman KOSONG (kertas polos) tidak
+            # perlu gambar apa pun — menyisipkan scan kertas kosong hanya
+            # membengkakkan EPUB. Halaman dengan gambar → sematkan gambarnya.
+            try:
+                import ocr_pintar as _OP
+                if src_png is None:
+                    src_png = _render_page_png(p)
+                if _OP.halaman_kosong(src_png):
+                    print(f"    Hal {p}: halaman kosong — tidak disisipkan",
+                          flush=True)
+                    return p, True
+            except Exception:
+                pass
+            # Halaman peta/ilustrasi: sisipkan gambar, beri keterangan lokasi.
+            # Model layout menyebut 'gambar' → tandai supaya pembaca tahu ini
+            # ilustrasi, bukan halaman rusak.
+            keterangan = ''
+            try:
+                import layout_yolo as _LY
+                if src_png is None:
+                    src_png = _render_page_png(p)
+                lay = _LY.klasifikasi_halaman(src_png)
+                if lay and lay.get('jenis') == 'gambar':
+                    keterangan = ' (peta/ilustrasi)'
+            except Exception:
+                pass
             # Halaman tanpa teks: pakai gambar asli bila ada (lebih kecil &
             # lebih tajam), selain itu render halaman sebagai gambar.
             if gambar_asli:
-                html = f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                html = f"<h2>Halaman {p} (Ilustrasi){keterangan}</h2>\n"
                 for i, g in enumerate(gambar_asli):
                     nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
                     if nama:
@@ -1283,14 +1478,61 @@ def process_page(p):
                 nama, _ = simpan_gambar(src_png, f"page_{p:04d}", kualitas=85)
                 nama = nama or f"page_{p:04d}.png"
                 html = (
-                    f"<h2>Halaman {p} (Ilustrasi)</h2>\n"
+                    f"<h2>Halaman {p} (Ilustrasi){keterangan}</h2>\n"
                     f"<div><img src='images/{nama}' alt='Hal {p}' "
                     f"style='max-width:100%;'/></div>"
                 )
         else:
             lines = [f"<h2>Halaman {p}</h2>"]
-            # --- TABEL / DAFTAR ISI: full-page image, SKIP terjemahan ---
-            if looks_like_table_or_toc(raw_text):
+            # --- Deteksi layout berbasis model (DocLayout-YOLO) ---
+            # Model memutuskan dari ISI halaman: teks / gambar / tabel /
+            # campuran. Ini lebih andal daripada geometri untuk buku pindai.
+            layout = None
+            _LY = None
+            try:
+                import layout_yolo as _LY2
+                _LY = _LY2
+                if src_png is None:
+                    src_png = _render_page_png(p)
+                layout = _LY.deteksi_layout(src_png)
+            except Exception as le:
+                print(f"    [warn] deteksi layout hal {p}: {le}", flush=True)
+            jenis = (_LY.klasifikasi_dari_data(layout)['jenis']
+                     if (layout and _LY) else None)
+
+            if jenis == 'campuran':
+                # Halaman berisi teks DAN tabel/gambar. Teks naratif tetap
+                # diterjemahkan; HANYA area tabel/gambar yang disisipkan.
+                # Menyisipkan seluruh halaman akan menduplikasi teks
+                # (asli Belanda + terjemahan) — itu bug lama.
+                print(f"    Hal {p}: campuran teks+tabel/gambar — teks tetap "
+                      f"diterjemahkan, potongan tabel disisipkan", flush=True)
+                try:
+                    kotak = [k for k in (layout or {}).get('kotak', [])
+                             if k['label'] in ('table', 'figure')
+                             and k['conf'] >= 0.40]
+                    if src_png is None:
+                        src_png = _render_page_png(p)
+                    potong = (_LY.potong_kotak(src_png, kotak, IMG_DIR,
+                                               f"potong_{p:04d}")
+                              if _LY else [])
+                    for i, berkas in enumerate(potong, 1):
+                        nama = pathlib.Path(berkas).name
+                        lines.append(
+                            f"<div class='illustration-wrapper'><figure>"
+                            f"<img src='images/{nama}' alt='Tabel/gambar hal {p}' "
+                            f"style='max-width:100%;'>"
+                            f"<figcaption>Tabel/gambar asli halaman {p} "
+                            f"(bagian {i}) — teks di sekitarnya diterjemahkan."
+                            f"</figcaption></figure></div>")
+                    if potong:
+                        print(f"    Hal {p}: {len(potong)} potongan "
+                              f"tabel/gambar disisipkan", flush=True)
+                except Exception as te:
+                    print(f"    [warn] gagal potong tabel hal {p}: {te}",
+                          flush=True)
+            # --- TABEL / DAFTAR ISI murni: full-page image, SKIP terjemahan ---
+            elif jenis == 'tabel' or looks_like_table_or_toc(raw_text):
                 try:
                     dest = IMG_DIR / f"page_{p:04d}.jpg"
                     src_full = src_png or _render_page_png(p)
@@ -1355,12 +1597,17 @@ def process_page(p):
                     lines.append(f"<p>{_esc(bersih)}</p>")
 
             # --- ILUSTRASI ASLI PDF di halaman teks ---
-            # Dulu ilustrasi di tengah halaman teks hilang karena hanya
-            # dideteksi vision. Sekarang objek gambar PDF jadi sumber utama.
-            # Ditaruh setelah teks agar tidak memotong alur baca.
+            # Halaman dengan BANYAK teks: gambar seukuran halaman hampir pasti
+            # scan halaman itu sendiri (sudah diwakili teks terjemahan) →
+            # jangan disisipkan, isi buku jadi ganda. Ilustrasi kecil di dalam
+            # teks tetap disisipkan.
             if gambar_asli:
                 disisip = 0
+                dilewat = 0
                 for i, g in enumerate(gambar_asli):
+                    if not _gambar_layak_sisip(g, p):
+                        dilewat += 1
+                        continue
                     nama, _ = simpan_gambar(g, f"fig_{p:04d}_{i + 1}")
                     if nama:
                         lines.append(
@@ -1372,6 +1619,9 @@ def process_page(p):
                         disisip += 1
                 if disisip:
                     print(f"    Hal {p}: {disisip} ilustrasi asli disisipkan", flush=True)
+                if dilewat:
+                    print(f"    Hal {p}: {dilewat} scan halaman dilewati "
+                          f"(teksnya sudah diterjemahkan)", flush=True)
             html = "\n".join(lines)
         # tulis atomik: tmp → rename (tidak ada setengah-file)
         tmp = page_html.with_suffix('.tmp')

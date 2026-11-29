@@ -267,3 +267,94 @@ def test_daftar_pustaka_tidak_ditandai():
 def test_halaman_pendek_tidak_dinilai():
     R, _ = _load_runner()
     assert R.looks_untranslated('KATA PENGANTAR') is False
+
+
+# ------------------------------------------------ meta-komentar di tengah
+def test_meta_komentar_di_tengah_dibuang():
+    R, _ = _load_runner()
+    txt = ("Translation, provide Indonesian text, because user requested "
+           "translation. Berikut terjemahan teks bahasa Inggris ke Bahasa "
+           "Indonesia yang natural dan fasih, dengan nama, tanggal, dan angka "
+           "tetap tidak berubah: We must learn to subvert and destroy our own "
+           "institutions before others do it for us, said the old general.")
+    out = R.strip_meta_commentary(txt)
+    assert 'provide Indonesian text' not in out
+    assert 'Berikut terjemahan' not in out
+    assert 'subvert and destroy' in out
+
+
+def test_teks_pendek_bukan_meta_tidak_dihapus():
+    """Judul bab / caption pendek tidak boleh dianggap meta-komentar."""
+    R, _ = _load_runner()
+    for t in ('DI BANDARA', 'LAMPIRAN XIII', 'Gambar 4: Olivier Blaise', 'DAFTAR PUSTAKA'):
+        assert R.strip_meta_commentary(t) == t
+
+
+def test_isian_tidak_memotong_paragraf_normal():
+    R, _ = _load_runner()
+    t = ('Sriwijaya diketahui luas merupakan kerajaan maritim terbesar di '
+         'Nusantara pada abad ketujuh sampai kesebelas, dan namanya disebut '
+         'dalam banyak sumber Tionghoa serta Arab.')
+    assert R.strip_meta_commentary(t) == t
+
+
+# ------------------------------------------------ pengaturan API (401)
+def _load_translate():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('bt_translate', os.path.join(BASE, 'translate.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_sentinel_keep_tidak_dipakai_sebagai_key():
+    T = _load_translate()
+    p = {'name': 'Router Bawaan (192.168.1.123:3005)', 'type': 'openai',
+         'base_url': 'http://192.168.1.123:3005/v1', 'api_key': '__KEEP__'}
+    key = T.resolve_key(p)
+    assert key != '__KEEP__'
+
+
+def test_key_masked_dikenali_sebagai_hint():
+    T = _load_translate()
+    assert T._is_masked_key('sk-\u2022\u2022\u2022\u2022bfff') is True
+    assert T._is_masked_key('sk-abc123real') is False
+    assert T._is_masked_key('') is False
+
+
+def test_key_masked_tidak_dikirim_sebagai_bearer():
+    T = _load_translate()
+    p = {'name': 'Tanpa Nama', 'type': 'openai',
+         'base_url': 'https://contoh.invalid/v1',
+         'api_key': 'sk-\u2022\u2022\u2022\u2022bfff'}
+    assert T.resolve_key(p) != 'sk-\u2022\u2022\u2022\u2022bfff'
+
+
+def test_fetch_models_tanpa_key_pesan_jelas():
+    T = _load_translate()
+    p = {'name': 'X', 'type': 'openai', 'base_url': 'https://contoh.invalid/v1',
+         'api_key': ''}
+    try:
+        T.fetch_remote_models(p, timeout=3)
+    except RuntimeError as e:
+        assert 'API key' in str(e)
+    else:
+        raise AssertionError('harus gagal karena key kosong')
+
+
+def test_meta_instruksi_model_dibuang():
+    """Model kecil kadang mengulang instruksi di output."""
+    R, _ = _load_runner()
+    t = ("Teks Inggris terjemah Indonesia. User minta.\n\n"
+         "Rubah cokelat cepat melompati anjing yang malas.")
+    out = R.strip_meta_commentary(t)
+    assert 'Teks Inggris' not in out
+    assert 'Rubah cokelat' in out
+
+
+def test_komentar_contoh_pangram_dibuang():
+    R, _ = _load_runner()
+    t = "Rubah cokelat cepat lompat lampaui anjing malas. Contoh pangram. Gunakan."
+    out = R.strip_meta_commentary(t)
+    assert 'Contoh pangram' not in out
+    assert 'Rubah cokelat' in out

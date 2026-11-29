@@ -64,7 +64,9 @@ JOBS_DIR.mkdir(exist_ok=True)
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 app.config['SECRET_KEY'] = _secret_key()
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024  # 200 MB
+# Batas unggah. Default 2 GB — cukup untuk PDF buku pindai berukuran besar.
+# Bisa diubah lewat env MAX_UPLOAD_MB tanpa mengubah kode.
+app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_UPLOAD_MB', '2048')) * 1024 * 1024
 
 # job_id -> Popen
 procs = {}
@@ -151,21 +153,23 @@ def page_preview(jid, page):
 
 
 def count_pages(pdf_path):
-    """Hitung halaman PDF: pypdf dulu, fallback pdfinfo."""
+    """Hitung halaman PDF: pdfinfo dulu (cepat, tidak memuat seluruh file),
+    fallback pypdf. PDF pindai 200 MB+ bisa menghabiskan RAM bila dipaksa
+    dibaca penuh oleh pypdf."""
+    try:
+        out = subprocess.run(['pdfinfo', str(pdf_path)],
+                             capture_output=True, text=True, timeout=120).stdout
+        for line in out.splitlines():
+            if line.startswith('Pages:'):
+                return int(line.split(':')[1].strip())
+    except Exception:
+        pass
     try:
         import pypdf
         with open(pdf_path, 'rb') as fh:
             return len(pypdf.PdfReader(fh).pages)
     except Exception:
-        try:
-            out = subprocess.run(['pdfinfo', str(pdf_path)],
-                                 capture_output=True, text=True, timeout=60).stdout
-            for line in out.splitlines():
-                if line.startswith('Pages:'):
-                    return int(line.split(':')[1].strip())
-        except Exception:
-            pass
-    return 0
+        return 0
 
 
 def _file_size_mb(p):
@@ -688,7 +692,8 @@ def api_provider_models():
 # API selalu jawab JSON; halaman web dapat pesan yang ramah — bukan traceback.
 @app.errorhandler(413)
 def too_large(e):
-    msg = 'File terlalu besar (maks 200 MB).'
+    mb = app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)
+    msg = f'File terlalu besar (maks {mb} MB).'
     if request.path.startswith('/api/'):
         return jsonify({'ok': False, 'error': msg}), 413
     return render_template('index.html', error=msg, VERSION=VERSION), 413

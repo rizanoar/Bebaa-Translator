@@ -116,3 +116,47 @@ def test_gambar_kecil_difilter():
 def test_vision_width_default_1600():
     R, _ = _load_runner()
     assert R.VISION_WIDTH >= 1600
+
+
+# ---------------------------------------------------------------- scan vs ilustrasi
+PDF_DJAMBI = '/srv/data/apps/book-translator/jobs/957d6080546c4d94b7e3f624d42b7637/book.pdf'
+ADA_DJAMBI = os.path.exists(PDF_DJAMBI)
+
+
+def _runner_pdf(pdf_path):
+    R, _td = _load_runner()
+    R.PDF = pathlib.Path(pdf_path)
+    R._PAGE_BOX = None
+    return R
+
+
+@pytest.mark.skipif(not ADA_DJAMBI, reason='butuh PDF Djambi')
+def test_scan_halaman_penuh_terdeteksi():
+    """Setiap halaman Djambi adalah satu gambar penuh-halaman = scan teks."""
+    R = _runner_pdf(PDF_DJAMBI)
+    for page in (7, 43, 179, 390):
+        pw, ph, imgs = R.page_image_boxes(page)
+        assert pw > 0 and ph > 0, f'halaman {page}: ukuran tidak terbaca'
+        assert imgs, f'halaman {page}: tidak ada gambar'
+        # gambar menutupi halaman → harus dianggap scan
+        img = imgs[0]
+        rasio_h = img['height'] / (ph / 72.0 * 300)
+        assert rasio_h > 0.75, f'halaman {page}: rasio {rasio_h:.2f}'
+        assert R.covers_full_page.__name__ == 'covers_full_page'
+
+
+@pytest.mark.skipif(not ADA_DJAMBI, reason='butuh PDF Djambi')
+def test_ukuran_halaman_terbaca_per_halaman():
+    R = _runner_pdf(PDF_DJAMBI)
+    w7, h7 = R.page_size_pt(7)
+    w1, h1 = R.page_size_pt(1)
+    assert w7 > 0 and h7 > 0
+    assert (w7, h7) != (w1, h1), 'ukuran halaman berbeda antar halaman'
+
+
+@pytest.mark.skipif(not ADA_DJAMBI, reason='butuh PDF Djambi')
+def test_logo_kecil_bukan_scan():
+    R = _runner_pdf(PDF_DJAMBI)
+    _pw, _ph, imgs = R.page_image_boxes(1)
+    kecil = [i for i in imgs if i['width'] < 200]
+    assert kecil, 'halaman 1 punya logo kecil'

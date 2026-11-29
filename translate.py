@@ -187,14 +187,34 @@ def _hermes_key():
 
 
 def resolve_key(p):
-    """Key efektif sebuah provider: dari config → env → file hermes."""
+    """Key efektif sebuah provider: dari config → env → file hermes.
+
+    Sentinel dari UI (bukan key asli) harus diabaikan:
+      '__KEEP__'     → UI tidak mengirim secret, pakai key tersimpan
+      'sk-••••xxxx'  → hint tersamarkan, bukan key
+    """
     key = (p.get("api_key") or "").strip()
-    if key:
+    if key and key != "__KEEP__" and not _is_masked_key(key):
         return key
+    name = (p.get("name") or "").strip()
+    # provider tersimpan dengan nama sama → pakai key-nya
+    try:
+        for sp in load_config().get("providers", []):
+            if (sp.get("name") or "").strip() == name:
+                stored = (sp.get("api_key") or "").strip()
+                if stored and stored != "__KEEP__" and not _is_masked_key(stored):
+                    return stored
+    except Exception:
+        pass
     base = (p.get("base_url") or "").rstrip("/")
     if base.startswith(DEFAULT_BASE_URL.rstrip("/")[:21]):  # host router bawaan
         return os.getenv("HERMES_CUSTOM_192_168_1_123_3005_API_KEY") or _hermes_key()
     return os.getenv("GENERIC_API_KEY", "")
+
+
+def _is_masked_key(key):
+    """True bila string ini hint tersamarkan (mengandung bullet ••)."""
+    return "\u2022" in (key or "") or (key or "").lower().startswith("sk-\u2022")
 
 
 # ---------------------------------------------------------------- HTTP
@@ -439,21 +459,44 @@ def _get_json(url, headers, timeout=10):
 
 
 def fetch_remote_models(p, timeout=10):
-    """Ambil daftar model dari provider (untuk picker di halaman Settings)."""
+    """Ambil daftar model dari provider (untuk picker di halaman Settings).
+
+    Key diselesaikan lewat resolve_key(): sentinel UI ('__KEEP__') dan hint
+    tersamarkan ('sk-••••') TIDAK dikirim sebagai Bearer token — itulah
+    penyebab 401 'API key required' saat menekan Tes koneksi.
+    """
     base = (p.get("base_url") or "").rstrip("/")
     if not base:
         raise RuntimeError("base_url provider kosong — isi dulu di Settings")
-    url = base + "/models"
+    key = resolve_key(p)
     if p.get("type") == "gemini":
-        data = _get_json(url, {"x-goog-api-key": resolve_key(p)}, timeout)
+        if not key:
+            raise RuntimeError(
+                "API key Gemini kosong — isi di kolom API key atau simpan "
+                "sebagai env GENERIC_API_KEY")
+        data = _get_json(base + "/models", {"x-goog-api-key": key}, timeout)
         out = []
         for m in data.get("models", []):
             name = (m.get("name") or "").replace("models/", "")
             methods = m.get("supportedGenerationMethods") or []
-            # hanya model yang bisa generateContent (bukan embedding dll.)
             if not name or (methods and "generateContent" not in methods):
                 continue
             out.append(name)
         return out
-    data = _get_json(url, {"Authorization": f"Bearer {resolve_key(p)}"}, timeout)
+    if not key:
+        raise RuntimeError(
+            "API key belum terisi untuk provider ini — isi kolom API key, "
+            "atau pastikan key tersimpan di config/env. "
+            f"(base_url: {base})")
+    try:
+        data = _get_json(base + "/models", {"Authorization": f"Bearer {key}"}, timeout)
+    except RuntimeError as e:
+        msg = str(e)
+        if "401" in msg:
+            raise RuntimeError(
+                f"Key ditolak router (401). Key yang dikirim panjangnya "
+                f"{len(key)} karakter. Periksa apakah key di Settings masih "
+                f"berlaku, atau kosongkan kolom key agar dipakai key dari "
+                f"~/.hermes/.env. Detail: {msg}")
+        raise
     return [m.get("id") for m in data.get("data", []) if m.get("id")]
