@@ -27,11 +27,14 @@ CONFIG_PATH = pathlib.Path(os.getenv(
 HERMES_ENV = pathlib.Path(os.path.expanduser("~/.hermes/.env"))
 
 # ---- Model chain default (identik dengan perilaku lama — router bawaan) ----
+# WAJIB >1 model: satu model saja berarti tidak ada fallback, dan timeout
+# pada satu halaman panjang (500+ kata) langsung menggagalkan halaman itu.
+# Urutan: cepat/murah dulu, cadangan berikutnya.
 DEFAULT_CHAIN = [
-    "Atruzz/nex-agi/nex-n2.5-mini:free",                       # primary (gratis)
-    "cf/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",         # fallback 1
-    "cf/@cf/qwen/qwen2.5-coder-32b-instruct",                  # fallback 2
-    "Atruzz/tencent/hy-mt2-30b-a3b",                           # fallback 3
+    "Hermesbebaa",                                    # primary (router)
+    "gemini/gemini-3.5-flash-lite",                   # cadangan cepat
+    "cf/@cf/qwen/qwen2.5-coder-32b-instruct",         # cadangan
+    "gemini/gemini-3-flash-preview",                  # cadangan terakhir
 ]
 DEFAULT_VISION_MODEL = "Hermesbebaa"
 DEFAULT_BASE_URL = "http://192.168.1.123:3005/v1"
@@ -423,6 +426,14 @@ def chat(prompt, retries=5, image_data_uri=None, skip_models=None, max_tokens=No
             except urllib.error.URLError as e:
                 # timeout / DNS / koneksi ditolak (HTTPError adalah subclass-nya)
                 last_err = f"koneksi gagal ke {p.get('base_url')} ({e.reason})"
+                break            # masalah jaringan → kandidat berikutnya
+            except TimeoutError:
+                # Model lambat/tersendat pada prompt panjang. Mengulang model
+                # yang sama 5x hanya membuang 5 x timeout (15 menit) sebelum
+                # pindah; langsung ke kandidat berikutnya jauh lebih cepat.
+                last_err = f"timeout {name} pada prompt panjang"
+                _MODEL_HEALTH[name] = "dead"
+                break
             except RuntimeError as e:
                 last_err = str(e)
             except Exception as e:
