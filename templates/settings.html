@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0b1220">
+  <meta name="theme-color" content="#071a35">
   <meta name="csrf-token" content="{{ CSRF }}">
   <title>Bebaa Book Translator – Settings API</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -11,12 +11,16 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <h1>⚙️ Pengaturan API</h1>
+      <h1>⚙️ Pengaturan</h1>
       <span>
         <a href="/">← Upload</a>
         {% if AUTH_ON %} · <a href="/logout">⎋ Keluar</a>{% endif %}
       </span>
     </div>
+    <section class="hero">
+      <div class="hero-kicker">Provider dan notifikasi</div>
+      <p>Atur urutan model cadangan, uji koneksi provider, dan kelola pemberitahuan job. Secret API tidak ditampilkan kembali.</p>
+    </section>
 
     {% if not AUTH_ON %}
     <div class="card" style="border-color:var(--amber)">

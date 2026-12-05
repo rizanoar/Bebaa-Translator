@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0b1220">
+  <meta name="theme-color" content="#071a35">
   <meta name="csrf-token" content="{{ CSRF }}">
   <title>Bebaa Book Translator – Upload</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -11,120 +11,123 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <h1 style="margin:0">🐻📚 Bebaa Book Translator</h1>
+      <h1 style="margin:0">📚 Bebaa Book Translator</h1>
       {% if AUTH_ON %}<a href="/logout">⎋ Keluar</a>{% endif %}
     </div>
 
+    <section class="hero">
+      <div class="hero-kicker">PDF → EPUB Bahasa Indonesia</div>
+      <p>Upload buku, periksa pengaturan pemrosesan, lalu pantau progres dan unduh hasil dari daftar pekerjaan.</p>
+    </section>
+
     {% if not AUTH_ON %}
     <div class="card" style="border-color:var(--amber)">
-      <p class="info" style="color:var(--amber);margin:0">🔓 Mode terbuka — siapa pun di jaringan bisa mengakses dashboard ini. Jalankan dengan env <code>FLASK_PASSWORD=…</code> untuk mengamankan.</p>
+      <p class="info" style="color:var(--amber);margin:0">Mode terbuka: siapa pun di jaringan bisa mengakses dashboard ini. Set <code>FLASK_PASSWORD</code> untuk mengamankannya.</p>
     </div>
     {% endif %}
-
     {% if error %}<div class="card"><p class="err">⚠️ {{ error }}</p></div>{% endif %}
 
-    <div class="card">
-      <form method="post" enctype="multipart/form-data" id="f">
-        <label>Pilih PDF buku (maks 200 MB)</label>
-        <div class="drop" id="drop" onclick="document.getElementById('pdf').click()">
-          <div class="big">📄</div>
-          <div id="droptext">Ketuk untuk memilih file PDF</div>
-        </div>
-        <input type="file" name="pdf" id="pdf" accept="application/pdf,.pdf" required>
-        <input type="hidden" name="csrf_token" value="{{ CSRF }}">
-
-        <div class="row">
-          <div>
-            <label for="batch" class="tooltip">Batch (halaman/gelombang)
-              <span class="tooltiptext">Jumlah halaman yang diproses sekaligus per iterasi. Lebih tinggi = lebih cepat tapi lebih banyak memori.</span>
-            </label>
-            <input type="number" name="batch" id="batch" min="1" max="20" value="10">
-            <div class="field-help">🔄 Proses paralel tiap gelombang</div>
+    <div class="upload-layout">
+      <section class="card">
+        <h2 class="section-title">Mulai terjemahan</h2>
+        <form method="post" enctype="multipart/form-data" id="f">
+          <label for="drop">File PDF</label>
+          <div class="drop" id="drop" role="button" tabindex="0" aria-describedby="filehelp">
+            <div class="big">⇧</div>
+            <div id="droptext">Pilih PDF atau seret file ke sini</div>
+            <div class="field-help" id="filehelp">File buku PDF · Maksimum unggahan mengikuti konfigurasi server</div>
           </div>
-          <div>
-            <label for="workers" class="tooltip">Paralel LLM (1-8)
-              <span class="tooltiptext">Jumlah permintaan LLM bersamaan. Efektif maksimum juga dibatasi API_CONCURRENCY di translate.py.</span>
-            </label>
-            <input type="number" name="workers" id="workers" min="1" max="8" value="4">
-            <div class="field-help">🤖 Concurrency LLM (default: 4)</div>
-          </div>
-        </div>
-        <div class="row">
-          <div>
-            <label for="maxp" class="tooltip">Batas halaman (0 = semua)
-              <span class="tooltiptext">Contoh: 50 = hanya 50 halaman pertama.</span>
-            </label>
-            <input type="number" name="max_pages" id="maxp" min="0" value="0">
-            <div class="field-help">📄 Untuk mencoba bagian awal buku</div>
-          </div>
-          <div>
-            <label class="tooltip">&nbsp;
-              <span class="tooltiptext">Hasil selalu EPUB Bahasa Indonesia.</span>
-            </label>
-            <div class="field-help" style="margin-top:.6rem">🌐 Bahasa apa pun → Indonesia<br>Hasil akhir: EPUB</div>
-          </div>
-        </div>
+          <input type="file" name="pdf" id="pdf" accept="application/pdf,.pdf" required>
+          <input type="hidden" name="csrf_token" value="{{ CSRF }}">
+          <div class="upload-summary hidden" id="file-summary" aria-live="polite"></div>
 
-        <div class="vision-section">
-          <h3>🔍 Vision OCR (opsional)</h3>
-          <label style="display:flex;align-items:center;gap:.5rem;margin:.5rem 0 0">
-            <input type="checkbox" name="use_vision" id="use_vision" value="1" style="width:auto">
-            <span>Deteksi &amp; potong gambar otomatis</span>
-          </label>
-          <p><b>Kapan perlu dihidupkan?</b></p>
-          <ul>
-            <li>Buku <b>hasil scan / foto</b> tanpa layer teks — pdftotext tidak bisa mengambil teks, OCR wajib.</li>
-            <li>Buku scan <b>kualitas jelek</b>: miring, pudar, noda — vision lebih tahan banting daripada tesseract.</li>
-            <li>Halaman <b>kaya ilustrasi/peta/grafik</b> yang ingin di-potong otomatis + diberi keterangan di EPUB.</li>
-          </ul>
-          <p><b>Bilamana TIDAK perlu:</b> PDF ber-teks biasa (hasil digital) — vision hanya menambah biaya & waktu. Tanpa vision pun buku scan tetap diproses via tesseract.</p>
-          <p style="color:var(--amber)">⚠️ Lebih lambat & lebih boros kuota: setiap halaman dikirim sebagai gambar ke model vision.</p>
-        </div>
+          <div class="form-grid">
+            <div>
+              <label for="maxp">Batas halaman</label>
+              <input type="number" name="max_pages" id="maxp" min="0" value="0">
+              <div class="field-help">0 = seluruh halaman. Isi angka untuk uji sebagian buku.</div>
+            </div>
+            <div>
+              <label for="workers">Pekerja paralel</label>
+              <input type="number" name="workers" id="workers" min="1" max="8" value="2">
+              <div class="field-help">2 disarankan di server ini agar hemat memori.</div>
+            </div>
+            <div>
+              <label for="batch">Ukuran batch</label>
+              <input type="number" name="batch" id="batch" min="1" max="20" value="5">
+              <div class="field-help">Jumlah halaman per gelombang pemrosesan.</div>
+            </div>
+            <div>
+              <label>Hasil</label>
+              <div class="upload-summary" style="margin-top:0">Bahasa Indonesia · EPUB</div>
+            </div>
+          </div>
 
-        <button class="btn" type="submit" id="go">🚀 Mulai Terjemahan</button>
-        <p class="info">Bahasa apapun otomatis dideteksi &amp; diterjemahkan ke Bahasa Indonesia. Jika sumber sudah Indonesia, teks lolos apa adanya.</p>
-      </form>
-    </div>
+          <details class="vision-section">
+            <summary><strong>Vision OCR dan ilustrasi</strong> <span class="field-help">Opsional · dapat menambah pemakaian API</span></summary>
+            <label style="display:flex;align-items:flex-start;gap:.6rem;margin:.75rem 0 0;color:var(--text)">
+              <input type="checkbox" name="use_vision" id="use_vision" value="1" style="width:auto;margin-top:.2rem">
+              <span>Gunakan Vision pada halaman scan atau visual yang memerlukan pembacaan/identifikasi.</span>
+            </label>
+            <p>Gambar PDF asli dan crop layout bisa ditempel tanpa Vision. Aktifkan untuk scan sulit dibaca atau jika perlu teks/caption dari ilustrasi. Vision tidak menjamin posisi crop kompleks tetap persis seperti PDF.</p>
+          </details>
 
-    <div class="card">
-      <a href="/jobs">🗂️ Lihat daftar pekerjaan terjemahan →</a><br>
-      <a href="/settings" style="margin-top:.4rem;display:inline-block">⚙️ Pengaturan API / provider →</a>
+          <button class="btn" type="submit" id="go">Mulai terjemahan</button>
+          <p class="info">Teks PDF diekstrak langsung bila tersedia. Jika teks tidak cukup, OCR lokal mencoba membaca scan. Halaman kosong dan visual ditangani terpisah.</p>
+        </form>
+      </section>
+
+      <aside>
+        <section class="card">
+          <h3>Alur kerja</h3>
+          <ol class="info" style="padding-left:1.2rem;line-height:1.7;margin-bottom:0">
+            <li>Pilih PDF.</li>
+            <li>Gunakan batas halaman untuk uji cepat.</li>
+            <li>Aktifkan Vision hanya bila perlu pembacaan/identifikasi visual.</li>
+            <li>Pantau job, lalu unduh EPUB.</li>
+          </ol>
+        </section>
+        <section class="card">
+          <h3>Pintasan</h3>
+          <p style="margin:.55rem 0"><a href="/jobs">Pekerjaan dan hasil →</a></p>
+          <p style="margin:.55rem 0"><a href="/settings">Provider API dan notifikasi →</a></p>
+        </section>
+      </aside>
     </div>
   </div>
 
-  <div class="bottom">
-    <a href="/" class="active"><span class="ic">📤</span>Upload</a>
-    <a href="/jobs"><span class="ic">🗂️</span>Pekerjaan</a>
-    <a href="/settings"><span class="ic">⚙️</span>Settings</a>
-  </div>
+  <nav class="bottom" aria-label="Navigasi utama">
+    <a href="/" class="active"><span class="ic">＋</span>Upload</a>
+    <a href="/jobs"><span class="ic">▤</span>Pekerjaan</a>
+    <a href="/settings"><span class="ic">⚙</span>Pengaturan</a>
+  </nav>
 
   <script>
     const drop = document.getElementById('drop');
     const input = document.getElementById('pdf');
     const txt = document.getElementById('droptext');
+    const summary = document.getElementById('file-summary');
+    function chooseFile() { input.click(); }
+    drop.addEventListener('click', chooseFile);
+    drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); chooseFile(); } });
     input.addEventListener('change', () => {
-      if (input.files.length) {
-        const f = input.files[0];
-        const mb = (f.size/1048576).toFixed(1);
-        txt.textContent = `${f.name} · ${mb} MB`;
-        drop.classList.add('has');
-      }
+      const f = input.files && input.files[0];
+      if (!f) { txt.textContent='Pilih PDF atau seret file ke sini'; summary.classList.add('hidden'); drop.classList.remove('has'); return; }
+      const mb = (f.size / 1048576).toFixed(1);
+      txt.textContent = f.name;
+      summary.textContent = `Dipilih: ${f.name} · ${mb} MB`;
+      summary.classList.remove('hidden'); drop.classList.add('has');
     });
     ['dragover','dragenter'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('on'); }));
     ['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('on'); }));
     drop.addEventListener('drop', e => {
-      if (e.dataTransfer.files.length) {
-        input.files = e.dataTransfer.files;
-        input.dispatchEvent(new Event('change'));
-      }
+      const f = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) { const dt = new DataTransfer(); dt.items.add(f); input.files = dt.files; input.dispatchEvent(new Event('change')); }
     });
-    document.getElementById('f').addEventListener('submit', () => {
-      const b = document.getElementById('go');
-      b.disabled = true; b.textContent = '⏳ Mengunggah…';
+    document.getElementById('f').addEventListener('submit', e => {
+      if (!input.files || !input.files.length) { e.preventDefault(); input.reportValidity(); return; }
+      const b = document.getElementById('go'); b.disabled = true; b.textContent = 'Mengunggah PDF…';
     });
   </script>
-  <footer style="text-align:center; padding:10px; color:#666; font-size:13px; margin-top:20px;">
-    Bebaa Book Translator {{ VERSION }}
-  </footer>
 </body>
 </html>

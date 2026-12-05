@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0b1220">
+  <meta name="theme-color" content="#071a35">
   <meta name="csrf-token" content="{{ CSRF }}">
   <title>Bebaa Book Translator – Progress</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -11,12 +11,16 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <h1>📖 Terjemahan</h1>
+      <h1>📖 Progres terjemahan</h1>
       <span>
         <a href="/">← Upload baru</a>
         {% if AUTH_ON %} · <a href="/logout">⎋ Keluar</a>{% endif %}
       </span>
     </div>
+    <section class="hero">
+      <div class="hero-kicker">Pemantauan job</div>
+      <p>Progres operasional menghitung halaman yang sudah diproses. Jika ada halaman kosong atau visual yang terlewat, tinjau detail dan EPUB sebelum menganggap isi buku lengkap.</p>
+    </section>
 
     <div class="card" id="main">
       <div style="display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap">

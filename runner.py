@@ -1421,6 +1421,12 @@ def process_page(p):
         return p, True
     try:
         print(f"[*] Hal {p}/{MAX_PAGE} ekstraksi teks...", flush=True)
+        # Cache vision hanya boleh dipakai jika page hasil vision masih ada.
+        # Jika halaman belum ada akibat crash, hapus cache visual basi agar
+        # retry vision penuh dapat membangun kembali teks + deteksi ilustrasi.
+        il_cache = WORK_DIR / f"illustrations_{p}.json"
+        if not page_html.exists() and il_cache.exists():
+            il_cache.unlink(missing_ok=True)
         raw_text, src_png = extract_text(p)
         # Buang header/footer/URL/nomor halaman berulang SEBELUM ke LLM
         raw_text = strip_running_headers(raw_text)
@@ -1432,36 +1438,53 @@ def process_page(p):
             gambar_asli = extract_pdf_images(p)
         except Exception as ge:
             print(f"    [warn] ekstraksi gambar hal {p} gagal: {ge}", flush=True)
-
         if word_cnt < 25:
-            # Halaman tanpa teks. Bedakan: halaman KOSONG (kertas polos) tidak
-            # perlu gambar apa pun — menyisipkan scan kertas kosong hanya
-            # membengkakkan EPUB. Halaman dengan gambar → sematkan gambarnya.
-            try:
-                import ocr_pintar as _OP
-                if src_png is None:
-                    src_png = _render_page_png(p)
-                if _OP.halaman_kosong(src_png):
-                    print(f"    Hal {p}: halaman kosong — tidak disisipkan",
-                          flush=True)
-                    return p, True
-            except Exception:
-                pass
-            # Halaman peta/ilustrasi: sisipkan gambar, beri keterangan lokasi.
-            # Model layout menyebut 'gambar' → tandai supaya pembaca tahu ini
-            # ilustrasi, bukan halaman rusak.
-            keterangan = ''
+            # Layout harus mengalahkan heuristik kontras: kertas warna rata
+            # dengan peta/tulisan tangan tetap punya konten visual bermakna.
+            _LY = None
+            layout = None
+            keputusan = None
             try:
                 import layout_yolo as _LY
                 if src_png is None:
                     src_png = _render_page_png(p)
-                lay = _LY.klasifikasi_halaman(src_png)
-                if lay and lay.get('jenis') == 'gambar':
-                    keterangan = ' (peta/ilustrasi)'
-            except Exception:
-                pass
-            # Halaman tanpa teks: pakai gambar asli bila ada (lebih kecil &
-            # lebih tajam), selain itu render halaman sebagai gambar.
+                layout = _LY.deteksi_layout(src_png)
+                keputusan = _LY.klasifikasi_dari_data(layout) if layout else None
+                print(f"    Hal {p}: layout {keputusan or 'tidak tersedia'}", flush=True)
+            except Exception as le:
+                print(f"    [warn] layout halaman {p} gagal: {le}", flush=True)
+
+            perlu_vision = USE_VISION and (
+                not keputusan or keputusan.get('jenis') in ('gambar', 'campuran', 'tabel'))
+            if perlu_vision:
+                try:
+                    vt, ilus = vision_ocr_page(src_png, p, text_only=False)
+                    if vt and len(vt.split()) >= 5:
+                        raw_text = strip_running_headers(vt)
+                        word_cnt = len(raw_text.split())
+                        il_cache = WORK_DIR / f"illustrations_{p}.json"
+                        if ilus:
+                            il_cache.write_text(json.dumps(ilus))
+                        print(f"    Hal {p}: vision selektif OCR {word_cnt} kata, "
+                              f"{len(ilus or [])} ilustrasi", flush=True)
+                except Exception as ve:
+                    print(f"    [warn] vision selektif hal {p} gagal: {ve}", flush=True)
+
+            visual_ada = bool(layout and (layout.get('gambar', 0) or layout.get('tabel', 0)))
+            if not visual_ada and keputusan and keputusan.get('jenis') == 'kosong':
+                try:
+                    import ocr_pintar as _OP
+                    if src_png is None:
+                        src_png = _render_page_png(p)
+                    if _OP.halaman_kosong(src_png):
+                        print(f"    Hal {p}: kosong menurut layout/OCR", flush=True)
+                        page_html.write_text(f"<h2>Halaman {p}</h2>\n")
+                        save_state(p)
+                        return p, True
+                except Exception:
+                    pass
+
+            keterangan = ' (peta/ilustrasi)' if keputusan and keputusan.get('jenis') in ('gambar', 'campuran') else ''
             if gambar_asli:
                 html = f"<h2>Halaman {p} (Ilustrasi){keterangan}</h2>\n"
                 for i, g in enumerate(gambar_asli):
@@ -1470,20 +1493,22 @@ def process_page(p):
                         html += (f"<div class='illustration-wrapper'><figure>"
                                  f"<img src='images/{nama}' alt='Hal {p}' "
                                  f"style='max-width:100%;'/></figure></div>\n")
-                print(f"    Hal {p}: {len(gambar_asli)} gambar asli disisipkan "
-                      f"(tanpa render penuh)", flush=True)
             else:
                 if src_png is None:
                     src_png = _render_page_png(p)
                 nama, _ = simpan_gambar(src_png, f"page_{p:04d}", kualitas=85)
                 nama = nama or f"page_{p:04d}.png"
-                html = (
-                    f"<h2>Halaman {p} (Ilustrasi){keterangan}</h2>\n"
-                    f"<div><img src='images/{nama}' alt='Hal {p}' "
-                    f"style='max-width:100%;'/></div>"
-                )
+                html = (f"<h2>Halaman {p} (Ilustrasi){keterangan}</h2>\n"
+                        f"<div><img src='images/{nama}' alt='Hal {p}' "
+                        f"style='max-width:100%;'/></div>")
+            if word_cnt >= 5:
+                id_txt, _ = translate_page_text(raw_text, page_num=p)
+                paras = [clean_paragraph_text(x.strip())
+                         for x in merge_ocr_paragraphs(id_txt).split("\n\n")]
+                html += ''.join(f"\n<p>{_esc(x)}</p>" for x in paras if x)
         else:
             lines = [f"<h2>Halaman {p}</h2>"]
+
             # --- Deteksi layout berbasis model (DocLayout-YOLO) ---
             # Model memutuskan dari ISI halaman: teks / gambar / tabel /
             # campuran. Ini lebih andal daripada geometri untuk buku pindai.

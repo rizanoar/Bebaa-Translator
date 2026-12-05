@@ -421,10 +421,12 @@ def klasifikasi_dari_data(hasil):
     rasio_tabel = hasil.get('rasio_tabel', 0.0)
     rasio_teks = hasil.get('rasio_teks', 0.0)
     std = hasil.get('std', 99.0)
-    # Kertas kosong: model kadang memberi 'figure' 99% karena tekstur scan,
-    # tapi tintanya nyaris tidak ada (std dev < 8, terukur 3-5).
-    if std < INK_KOSONG and teks == 0:
-        return {'jenis': 'kosong', 'alasan': f'std {std:.1f} (kertas kosong)'}
+    # Kontras rendah hanya sinyal kosong jika model juga tidak mendeteksi
+    # gambar/tabel. Peta, tulisan tangan, atau figur gelap pada kertas rata
+    # tetap harus dipertahankan (Djambi p4/p402/p403 terbukti kasus nyata).
+    if (std < INK_KOSONG and teks == 0 and gambar == 0
+            and hasil.get('tabel', 0) == 0):
+        return {'jenis': 'kosong', 'alasan': f'std {std:.1f} dan tanpa kotak bermakna'}
     if teks == 0 and gambar == 0 and hasil.get('tabel', 0) == 0:
         return {'jenis': 'kosong', 'alasan': 'tidak ada kotak teks/gambar/tabel'}
     # Tabel hanya menguasai halaman bila luasnya melebihi luas teks.

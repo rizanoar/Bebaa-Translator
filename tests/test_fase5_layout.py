@@ -96,9 +96,30 @@ def test_halaman_kosong_dikenali_kosong(tmp_path):
     assert hasil['jenis'] == 'kosong', hasil
 
 
+def test_halaman_kontras_rendah_dengan_gambar_bukan_kosong():
+    """Kertas rata bisa membawa peta/tulisan tangan; box figure mengalahkan std."""
+    hasil = {
+        'teks': 0, 'gambar': 1, 'tabel': 0,
+        'rasio_gambar': 0.99, 'rasio_tabel': 0.0,
+        'rasio_teks': 0.0, 'std': 4.0,
+    }
+    keputusan = LY.klasifikasi_dari_data(hasil)
+    assert keputusan['jenis'] == 'gambar'
+
+
+def test_halaman_kontras_rendah_tanpa_box_visual_kosong():
+    """Kontras rendah tanpa box teks/gambar/tabel tetap boleh dilewati."""
+    hasil = {
+        'teks': 0, 'gambar': 0, 'tabel': 0,
+        'rasio_gambar': 0.0, 'rasio_tabel': 0.0,
+        'rasio_teks': 0.0, 'std': 4.0,
+    }
+    keputusan = LY.klasifikasi_dari_data(hasil)
+    assert keputusan['jenis'] == 'kosong'
+
+
 @ada_model
 def test_potong_kotak_menghasilkan_gambar_lebih_kecil(tmp_path):
-    """Potongan tabel harus lebih kecil dari halaman penuh."""
     png = _render(59, tmp_path / 'hal')
     if png is None:
         pytest.skip('PDF Djambi tidak tersedia')
