@@ -929,10 +929,13 @@ def _sha1_file(path):
     return h.hexdigest()
 
 
-def list_page_images(page):
-    """Daftar objek gambar di halaman (dari `pdfimages -list`).
-    Return list dict {num, width, height, xppi, yppi, size}. Kosong bila
-    halaman tidak punya gambar atau pdfimages tidak tersedia."""
+def _baca_objek_halaman(page):
+    """Objek gambar halaman dari `pdfimages -list` lengkap dengan tipe & xppi.
+
+    Return list dict {num, type, width, height, xppi, yppi}. `type` bernilai
+    'image' atau 'mask' — halaman MRC/LuraDocument menyimpan satu lapisan
+    gambar + satu mask JBIG2 untuk tinta, dan mask itu BUKAN ilustrasi.
+    """
     try:
         out = subprocess.run(['pdfimages', '-f', str(page), '-l', str(page), '-list', str(PDF)],
                              capture_output=True, text=True, timeout=120).stdout
@@ -941,22 +944,71 @@ def list_page_images(page):
     hasil = []
     for line in out.splitlines()[2:]:
         f = line.split()
-        if len(f) < 5 or not f[0].isdigit():
+        if len(f) < 6 or not f[0].isdigit():
             continue
+
+        def _angka(x):
+            try:
+                return float(x)
+            except ValueError:
+                return 0.0
+
         try:
-            hasil.append({'num': int(f[1]), 'width': int(f[3]), 'height': int(f[4])})
+            # Kolom kanan: ... x-ppi y-ppi size ratio. Kolom "object ID"
+            # bisa berisi dua token, jadi ambil dari ujung baris.
+            xppi = _angka(f[-4])
+            yppi = _angka(f[-3])
+            hasil.append({'num': int(f[1]), 'type': f[2].lower(),
+                          'width': int(f[3]), 'height': int(f[4]),
+                          'xppi': xppi, 'yppi': yppi})
         except (ValueError, IndexError):
             continue
     return hasil
 
 
-def extract_pdf_images(page):
-    """Ekstrak gambar ASLI halaman dari PDF. Return list path (urut atas→bawah).
+def _objek_menutupi_halaman(obj, pw, ph):
+    """True bila objek seukuran halaman pada dpi objek itu sendiri.
 
-    Filter: buang gambar lebih kecil dari IMG_MIN_SIDE (ikon, garis, artefak).
-    Fallback: return [] bila pdfimages gagal — pemanggil memakai render halaman.
+    Perbandingan memakai xppi/yppi dari `pdfimages -list`, bukan asumsi
+    300 dpi: lapisan latar MRC berukuran 732x1204 px hanya 117 dpi, jadi
+    dengan patokan 300 dpi gambar sehalaman penuh tampak "kecil" dan ikut
+    disisipkan sebagai ilustrasi padahal itu scan halaman itu sendiri.
     """
-    infos = list_page_images(page)
+    if not (pw and ph) or not obj.get('width') or not obj.get('height'):
+        return False
+    xppi = obj.get('xppi') or 0
+    yppi = obj.get('yppi') or xppi
+    if not xppi or not yppi:
+        return False
+    harap_w = pw / 72.0 * xppi
+    harap_h = ph / 72.0 * yppi
+    return (obj['width'] >= harap_w * 0.8) and (obj['height'] >= harap_h * 0.8)
+
+
+def list_page_images(page):
+    """Daftar objek gambar di halaman (dari `pdfimages -list`).
+    Return list dict {num, width, height, xppi, yppi, size}. Kosong bila
+    halaman tidak punya gambar atau pdfimages tidak tersedia."""
+    return [{'num': o['num'], 'width': o['width'], 'height': o['height'],
+             'xppi': o['xppi'], 'yppi': o['yppi']}
+            for o in _baca_objek_halaman(page) if o['type'] == 'image']
+
+
+def extract_pdf_images(page):
+    """Ekstrak ilustrasi ASLI halaman dari PDF. Return list path.
+
+    Halaman MRC (Archive.org/LuraDocument: lapisan gambar + mask JBIG2)
+    mengembalikan [] karena lapisannya bukan ilustrasi: menghasilkan
+    "x-ray" (mask hitam-putih) atau scan buram sehalaman. Pemanggil
+    memakai render halaman (`pdftoppm`) yang menyusun ulang lapisan
+    dengan benar.
+    """
+    objek = _baca_objek_halaman(page)
+    if not objek:
+        return []
+    if any(o['type'] == 'mask' for o in objek):
+        return []                     # halaman komposit MRC → pakai render
+    infos = [o for o in objek if o['type'] == 'image']
     if not infos:
         return []
     tmpdir = WORK_DIR / '.imgtmp'
@@ -970,8 +1022,10 @@ def extract_pdf_images(page):
                        capture_output=True, timeout=300)
     except Exception:
         return []
+    pw, ph = page_size_pt(page)
     hasil = []
-    for f in sorted(tmpdir.glob(f'p{page}-*')):
+    for idx, f in enumerate(sorted(tmpdir.glob(f'p{page}-*'))):
+        meta = infos[idx] if idx < len(infos) else {}
         try:
             from PIL import Image
             with Image.open(f) as im:
@@ -980,6 +1034,8 @@ def extract_pdf_images(page):
             continue
         if min(w, h) < IMG_MIN_SIDE:
             continue          # ikon / garis pemisah / artefak
+        if _objek_menutupi_halaman({**meta, 'width': w, 'height': h}, pw, ph):
+            continue          # scan halaman penuh, bukan ilustrasi
         hasil.append(f)
     return hasil
 
