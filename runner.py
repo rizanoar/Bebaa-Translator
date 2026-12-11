@@ -116,18 +116,112 @@ def pdf_page_count():
 # Deteksi: kata kunci (word-boundary, bukan substring) + pola struktur
 # (paragraf pendek banyak + baris berangka) + TANPA paragraf naratif panjang.
 TABLE_KEYWORDS = [
-    # Indonesian / Dutch kata kunci tabel & statistik
-    'tabel', 'tabel 1', 'statistik', 'curah hujan', 'regenval', 'stasiun',
-    'stationsnaam', 'observatie', 'waarneming', 'periode', 'tijdvak',
-    'gemiddeld', 'aantal', 'hoogte', 'nummer', 'bladzijde',
+    # Kata kunci SPESIFIK tabel & statistik. Jangan masukkan kata umum
+    # Belanda seperti 'aantal'/'hoogte'/'gemiddeld': kata itu muncul di
+    # prosa biasa dan dulu menyebabkan halaman naratif (Midden-Sumatra
+    # hlm 88, 112, 133, ...) salah dianggap tabel → terjemahannya hilang.
+    'tabel', 'statistik', 'curah hujan', 'regenval', 'waarneming',
+    'observatie', 'stationsnaam', 'tabel 1',
     # TOC/index markers
     'daftar isi', 'inhoudsopgave', 'table of contents', 'indeks', 'lampiran',
 ]
 TOC_TITLE_RE = re.compile(r'\b(daftar isi|inhoudsopgave|table of contents|register van)\b')
+# Judul daftar isi/daftar gambar di baris-baris awal halaman. Diperiksa hanya
+# pada 3 baris pertama supaya kata 'inhoud' di tengah prosa tidak memicu.
+TOC_HEAD_RE = re.compile(
+    r'\b(lijst der platen|lijst van platen|lijst der kaarten|daftar isi|'
+    r'daftar gambar|daftar peta|inhoudsopgave|inhoud|table of contents|'
+    r'list of plates|register van)\b')
 TABLE_MIN_SHORT_RATIO = 0.70   # >=70% paragraf <=8 kata = pola tabel
 TABLE_MIN_P = 6                # minimal paragraf agar layak dinilai
 TABLE_MAX_PARA_WORDS = 30      # ada 1 paragraf >30 kata → naratif, bukan tabel
 TABLE_AVG_PARA_WORDS = 14      # rata-rata kata/paragraf harus pendek
+# Deteksi struktural dari `pdftotext -layout` (sumber paling andal):
+# baris daftar isi berakhir dengan nomor halaman, baris tabel punya >=3 angka.
+STRUKTUR_MIN_GARIS = 6
+STRUKTUR_MIN_RASIO = 0.25      # >=25% baris berpola → tabel/TOC
+
+
+def struktur_baris(text):
+    """Statistik baris teks ber-layout (`pdftotext -layout`).
+
+    Halaman prosa: hampir tidak ada baris yang berakhir nomor halaman
+    (Midden-Sumatra: <=1,4%), halaman daftar isi: 36-47%. Pemisahnya tajam,
+    jadi deteksi tidak perlu menebak dari kata kunci.
+    """
+    lines = [l.strip() for l in (text or '').splitlines() if l.strip()]
+    garis = len(lines)
+    if garis < STRUKTUR_MIN_GARIS:
+        return {'garis': garis, 'bernomor': 0, 'padat': 0,
+                'rasio_bernomor': 0.0, 'rasio_padat': 0.0, 'rata_kata': 0.0}
+    bernomor = padat = 0
+    for l in lines:
+        m = re.match(r'^(.*?)(\d{1,4})\s*[.)]?\s*$', l)
+        if m and not re.search(r'\d', m.group(1)) and re.search(r'[A-Za-z]{3,}', m.group(1)):
+            bernomor += 1        # label teks ... nomor halaman
+        if len(re.findall(r'\d+(?:[.,]\d+)?', l)) >= 3:
+            padat += 1           # baris isi tabel angka
+    kata = sum(len(l.split()) for l in lines)
+    return {'garis': garis, 'bernomor': bernomor, 'padat': padat,
+            'rasio_bernomor': bernomor / garis,
+            'rasio_padat': padat / garis,
+            'rata_kata': kata / garis}
+
+
+def tabel_dari_struktur(struktur):
+    """True bila statistik baris menunjukkan pola tabel/daftar isi."""
+    if not struktur or struktur.get('garis', 0) < STRUKTUR_MIN_GARIS:
+        return False
+    return (struktur.get('rasio_bernomor', 0.0) >= STRUKTUR_MIN_RASIO
+            or struktur.get('rasio_padat', 0.0) >= STRUKTUR_MIN_RASIO)
+
+
+def teks_layout_halaman(p):
+    """Teks halaman dengan tata letak dipertahankan (pdftotext -layout)."""
+    try:
+        r = subprocess.run(
+            ['pdftotext', '-layout', '-f', str(p), '-l', str(p),
+             str(PDF), '-'],
+            capture_output=True, text=True, timeout=120)
+        return r.stdout or ''
+    except Exception:
+        return ''
+
+
+def judul_daftar_di_atas(text, max_baris=2):
+    """True bila baris teratas halaman adalah judul daftar isi/gambar.
+
+    Dibatasi 2 baris dan <=8 kata: judul daftar selalu pendek dan berada di
+    paling atas ("LIJST DER PLATEN.", "INHOUD."). Kata 'inhoud' yang muncul
+    di tengah kalimat prosa tidak boleh memicu deteksi.
+    """
+    lines = [l.strip() for l in (text or '').splitlines() if l.strip()]
+    for l in lines[:max_baris]:
+        if len(l.split()) > 8:
+            continue
+        if TOC_HEAD_RE.search(l.lower()):
+            return True
+    return False
+
+
+def halaman_tabel_atau_toc(p, raw_text):
+    """True bila halaman berpola tabel/daftar isi → gambar penuh, tanpa terjemahan.
+
+    Urutan bukti: judul daftar di baris atas, struktur baris layout, lalu pola
+    paragraf. Halaman prosa TIDAK boleh masuk: dulu 12 halaman naratif
+    Midden-Sumatra kehilangan terjemahan karena kata umum 'aantal'/'hoogte'
+    dihitung sebagai kata kunci tabel.
+    """
+    layout_text = teks_layout_halaman(p)
+    if judul_daftar_di_atas(layout_text):
+        return True, 'judul daftar isi/platen di bagian atas halaman'
+    struktur = struktur_baris(layout_text)
+    if tabel_dari_struktur(struktur):
+        return True, (f"struktur baris {struktur['bernomor']}/{struktur['garis']} "
+                      f"bernomor, {struktur['padat']} padat angka")
+    if looks_like_table_or_toc(raw_text):
+        return True, 'pola paragraf pendek + kata kunci'
+    return False, ''
 
 def looks_like_table_or_toc(text, html=None):
     """Deteksi pola tabel/daftar-isi dari teks halaman.
@@ -1581,6 +1675,8 @@ def process_page(p):
             jenis = (_LY.klasifikasi_dari_data(layout)['jenis']
                      if (layout and _LY) else None)
 
+            _tabel, _alasan_tabel = halaman_tabel_atau_toc(p, raw_text)
+
             if jenis == 'campuran':
                 # Halaman berisi teks DAN tabel/gambar. Teks naratif tetap
                 # diterjemahkan; HANYA area tabel/gambar yang disisipkan.
@@ -1613,7 +1709,10 @@ def process_page(p):
                     print(f"    [warn] gagal potong tabel hal {p}: {te}",
                           flush=True)
             # --- TABEL / DAFTAR ISI murni: full-page image, SKIP terjemahan ---
-            elif jenis == 'tabel' or looks_like_table_or_toc(raw_text):
+            if jenis == 'tabel' or _tabel:
+                if _alasan_tabel:
+                    print(f"    Hal {p}: tabel/daftar isi — {_alasan_tabel}",
+                          flush=True)
                 try:
                     dest = IMG_DIR / f"page_{p:04d}.jpg"
                     src_full = src_png or _render_page_png(p)
