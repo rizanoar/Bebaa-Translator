@@ -829,11 +829,90 @@ def strip_meta_commentary(txt):
     return s
 
 
+CHUNK_MAKS_CHAR = 700   # provider ini ~45 s per 700 char; >=2.5k char timeout 180 s
+PROMPT_TERJEMAH = (
+    "Translate this {lang} book text to natural, fluent Indonesian "
+    "(Bahasa Indonesia). Keep names, dates, and numbers unchanged. "
+    "Output ONLY the translation, no explanations.\n\n")
+
+
+def potong_teks(teks, maks=CHUNK_MAKS_CHAR):
+    """Pecah teks jadi potongan <= `maks` karakter pada batas paragraf.
+
+    Prompt satu halaman penuh (~4-5 ribu karakter) membuat provider lambat
+    timeout 180 detik dan halaman gagal total; 4 potongan ~1.000 karakter
+    masing-masing selesai. Paragraf yang lebih besar dari `maks` dipotong
+    pada batas kalimat agar tidak ada teks hilang.
+    """
+    teks = (teks or '').strip()
+    if not teks:
+        return []
+    if len(teks) <= maks:
+        return [teks]
+    paras, buf = [], ''
+    for p in re.split(r'\n\s*\n', teks):
+        p = p.strip()
+        if not p:
+            continue
+        if len(p) > maks:
+            if buf:
+                paras.append(buf)
+                buf = ''
+            # pecah per kalimat, lalu paksa per `maks` bila masih panjang
+            for kal in re.split(r'(?<=[.!?])\s+', p):
+                while len(kal) > maks:
+                    paras.append(kal[:maks])
+                    kal = kal[maks:]
+                if kal:
+                    paras.append(kal)
+            continue
+        if len(buf) + len(p) + 2 > maks and buf:
+            paras.append(buf)
+            buf = p
+        else:
+            buf = (buf + '\n\n' + p).strip() if buf else p
+    if buf:
+        paras.append(buf)
+    return paras
+
+
+def _terjemah_potongan(potongan, lang, page_num):
+    """Terjemahkan satu potongan; bila gagal, belah dua dan coba lagi."""
+    prompt = PROMPT_TERJEMAH.format(lang=lang) + potongan
+    try:
+        out = chat(prompt, retries=3)
+        if out and out.strip():
+            return out
+    except Exception as e:
+        if len(potongan) < 300:
+            raise
+        print(f"    Hal {page_num or '?'}: potongan {len(potongan)} char gagal "
+              f"({str(e)[:80]}) → belah dua", flush=True)
+    if len(potongan) < 300:
+        raise RuntimeError("potongan pendek tetap gagal diterjemahkan")
+    tengah = len(potongan) // 2
+    pisah = potongan.rfind(' ', 0, tengah) or tengah
+    return (_terjemah_potongan(potongan[:pisah], lang, page_num) + '\n\n'
+            + _terjemah_potongan(potongan[pisah:], lang, page_num))
+
+
+def terjemah_bertahap(raw_text, lang, page_num=None):
+    """Terjemahkan halaman per potongan paragraf → satu teks utuh."""
+    potongan = potong_teks(raw_text)
+    if len(potongan) > 1:
+        print(f"    Hal {page_num or '?'}: terjemahan dipecah {len(potongan)} "
+              f"potongan (teks {len(raw_text)} char)", flush=True)
+    hasil = [_terjemah_potongan(x, lang, page_num) for x in potongan]
+    return '\n\n'.join(x.strip() for x in hasil if x and x.strip())
+
+
 def translate_page_text(raw_text, page_num=None):
     """Terjemahkan satu teks halaman → Indonesia (cache + retry).
     Sumber sudah Bahasa Indonesia → lolos langsung tanpa panggil LLM.
     page_num: nomor halaman (dipakai TEST_FAIL_PAGES).
 
+    Teks dipecah per paragraf (<=CHUNK_MAKS_CHAR) sebelum dikirim: satu prompt
+    halaman penuh membuat provider timeout dan halaman gagal total.
     Output divalidasi: meta-komentar model dibuang; bila hasilnya masih
     didominasi bahasa Inggris padahal sumber bukan Inggris, dicoba sekali
     lagi dengan penegasan. Kegagalan validasi TIDAK menggagalkan job —
@@ -847,14 +926,9 @@ def translate_page_text(raw_text, page_num=None):
         print(f"    Hal {page_num or '?'}: sumber sudah Bahasa Indonesia → tanpa terjemahan", flush=True)
         cache_put(raw_text, raw_text)
         return raw_text, False
-    prompt = (
-        f"Translate this {lang} book text to natural, fluent Indonesian "
-        f"(Bahasa Indonesia). Keep names, dates, and numbers unchanged. "
-        f"Output ONLY the translation, no explanations.\n\n{raw_text}"
-    )
     if TEST_FAIL_PAGES and page_num in TEST_FAIL_PAGES:
         raise RuntimeError(f"TEST_FAIL_PAGES aktif (halaman {page_num} gagal disengaja)")
-    out = chat(prompt, retries=5)   # chat() sudah retry+backoff+anti-truncation
+    out = terjemah_bertahap(raw_text, lang, page_num)
     if not out or not out.strip():
         raise RuntimeError("terjemahan kosong dari model")
 
@@ -863,10 +937,7 @@ def translate_page_text(raw_text, page_num=None):
     clean = strip_meta_commentary(out)
     if not clean or (meta_found and len(clean.split()) < 8):
         print(f"    Hal {page_num or '?'}: [warn] output hanya meta-komentar → retry tegas", flush=True)
-        clean = strip_meta_commentary(chat(
-            "Translate the following text into Indonesian. "
-            "Do NOT comment about the source language. Do NOT add any preface. "
-            "Output the translation only.\n\n" + raw_text, retries=3))
+        clean = strip_meta_commentary(terjemah_bertahap(raw_text, lang, page_num))
         meta_found = False
 
     # Validasi bahasa: terjemahan Indonesia yang benar hampir tidak pernah
@@ -876,10 +947,9 @@ def translate_page_text(raw_text, page_num=None):
         if looks_untranslated(clean) and ratio > 0.08:
             print(f"    Hal {page_num or '?'}: [warn] output {ratio:.0%} stopword Inggris "
                   f"+ kalimat Inggris utuh → retry penegasan", flush=True)
-            retry_txt = strip_meta_commentary(chat(
-                f"Translate to Indonesian (Bahasa Indonesia). The output MUST be in "
-                f"Indonesian, not English, not {lang}. Keep names/numbers. "
-                f"Output the translation only.\n\n{raw_text}", retries=3))
+            retry_txt = strip_meta_commentary(
+                terjemah_bertahap(raw_text, f"{lang} (output MUST be Indonesian, "
+                                            f"not {lang})", page_num))
             if retry_txt and english_ratio(retry_txt) < ratio:
                 clean = retry_txt
             else:

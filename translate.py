@@ -388,8 +388,11 @@ def chat(prompt, retries=5, image_data_uri=None, skip_models=None, max_tokens=No
         if name in skip or model in skip:
             continue
         if _MODEL_HEALTH.get(name) == "dead":
-            _MODEL_HEALTH[name] = "retry"   # reset setelah 1 request berikutnya
-            continue
+            # JANGAN lewati model: dengan satu provider saja, melewati model
+            # membuat semua halaman berikutnya gagal dengan "unknown error"
+            # tanpa pernah benar-benar dicoba. Beri satu percobaan lagi —
+            # kegagalan sebelumnya bisa karena prompt panjang, bukan API key.
+            _MODEL_HEALTH[name] = "retry"
         attempt_mt = mt
         for attempt in range(retries):
             try:
